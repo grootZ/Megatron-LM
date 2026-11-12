@@ -369,6 +369,9 @@ class OptimizerConfig:
     pin_cpu_params: bool = True
     """If True, pin the optimizer parameters to CPU memory."""
 
+    cpu_optimizer_param_device_cast: bool = False
+    """If True, cast the CPU master weight to the device param dtype on the device."""
+
     ################
     # Miscellaneous
     ################
