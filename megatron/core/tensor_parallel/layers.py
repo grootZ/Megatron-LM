@@ -98,7 +98,10 @@ def param_is_not_tensor_parallel_duplicate(param, tp_group=None, expert_tp_group
     if hasattr(param, "tensor_model_parallel") and param.tensor_model_parallel:
         return True
     # allreduce=False marks parameters reduced over expert DP, so filter their duplicates over ETP.
-    if not getattr(param, "allreduce", True) and expert_tp_group is not None:
+    if not getattr(param, "allreduce", True):
+        if expert_tp_group is None:
+            # Legacy callers pass ordinary TP, which must not filter expert shards.
+            return True
         tp_group = expert_tp_group
     # Prefer provided tp_group when available (new explicit path).
     if tp_group is not None:

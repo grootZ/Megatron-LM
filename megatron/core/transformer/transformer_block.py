@@ -397,7 +397,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                 hidden_size=self.config.hidden_size,
                 eps=self.config.layernorm_epsilon,
             )
-            if self.config.enable_hyper_connections:
+            if self.config.enable_hyper_connections and not getattr(self.final_layernorm, "contracts_mhc_streams", False):
                 hc_mult = self.config.num_residual_streams
                 hc_dim = self.config.hidden_size * hc_mult
                 self.hc_head_fn = mark_keep_in_fp32(nn.Parameter(torch.randn(hc_mult, hc_dim)))
@@ -522,14 +522,15 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                 mhc_multistream = hidden_states
             # DSv4 introduced the new output contraction for mHC.
             # [s, b, n*C] -> [s, b, C]
-            hidden_states = learned_output_contract(
-                hidden_states,
-                self.hc_head_fn,
-                self.hc_head_base,
-                self.hc_head_scale,
-                self.config.num_residual_streams,
-                self.config.layernorm_epsilon,
-            )
+            if not getattr(self.final_layernorm, "contracts_mhc_streams", False):
+                hidden_states = learned_output_contract(
+                    hidden_states,
+                    self.hc_head_fn,
+                    self.hc_head_base,
+                    self.hc_head_scale,
+                    self.config.num_residual_streams,
+                    self.config.layernorm_epsilon,
+                )
 
         # Final layer norm.
         if self.final_layernorm is not None:
@@ -578,21 +579,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
     def _get_layer(self, layer_number: int):
         return self.layers[layer_number]
 
-    def _checkpointed_forward(
-        self,
-        hidden_states: Tensor,
-        attention_mask: Tensor,
-        context: Tensor,
-        context_mask: Tensor,
-        rotary_pos_emb: Tensor,
-        attention_bias: Tensor,
-        packed_seq_params: PackedSeqParams,
-        use_inner_quantization_context: bool,
-        padding_mask: Optional[Tensor] = None,
-        extract_layer_indices: Optional[Set[int]] = None,
-        layer_offset: int = 0,
-        input_ids: Optional[Tensor] = None,
-    ):
+    def _checkpointed_forward(self, hidden_states: Tensor, attention_mask: Tensor, context: Tensor, context_mask: Tensor, rotary_pos_emb: Tensor, attention_bias: Tensor, packed_seq_params: PackedSeqParams, use_inner_quantization_context: bool, padding_mask: Optional[Tensor]=None, extract_layer_indices: Optional[Set[int]]=None, layer_offset: int=0, input_ids: Optional[Tensor]=None):
         """Forward method with activation checkpointing.
 
         Args:
@@ -607,153 +594,84 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             If extract_layer_indices is empty: hidden_states tensor
             If extract_layer_indices is non-empty: (hidden_states, intermediate_hidden_states) tuple
         """
+        _relax_checkpoint_mask = None
+        if getattr(self.config, '_relax_qwen35_optimized', False):
+            _relax_checkpoint_mask = tuple(getattr(packed_seq_params, '_qwen_recompute_mask'))
         if extract_layer_indices is None:
             extract_layer_indices = set()
         intermediate_hidden_states: List[Tensor] = []
-
-        # Unpack dual RoPE before checkpointing because autograd only accepts
-        # tensors (or None) in save_for_backward.
         is_dual_rope = isinstance(rotary_pos_emb, (tuple, list))
-        assert (
-            not is_dual_rope or len(rotary_pos_emb) == 2
-        ), "Dual RoPE input length is not equal to 2"
+        assert not is_dual_rope or len(rotary_pos_emb) == 2, 'Dual RoPE input length is not equal to 2'
         rotary_pos_emb = rotary_pos_emb if is_dual_rope else (None, rotary_pos_emb)
 
         def custom(start: int, end: int):
-            def custom_forward(
-                hidden_states,
-                attention_mask,
-                context,
-                context_mask,
-                rotary_pos_emb_local,
-                rotary_pos_emb_global,
-                padding_mask=None,
-            ):
-                rotary_pos_emb = (
-                    (rotary_pos_emb_local, rotary_pos_emb_global)
-                    if is_dual_rope
-                    else rotary_pos_emb_global
-                )
+            # Capture this microbatch before a later prepare() replaces layer state.
+            ple_states = {}
+            for index in range(start, end):
+                ple = getattr(self._get_layer(index), "per_layer_embedding", None)
+                if ple is not None:
+                    ple_states[index] = ple.capture_checkpoint_state()
 
+
+            def custom_forward(hidden_states, attention_mask, context, context_mask, rotary_pos_emb_local, rotary_pos_emb_global, padding_mask=None):
+                rotary_pos_emb = (rotary_pos_emb_local, rotary_pos_emb_global) if is_dual_rope else rotary_pos_emb_global
                 for index in range(start, end):
                     layer = self._get_layer(index)
-
-                    # Get appropriate inner quantization context
-                    if use_inner_quantization_context:
-                        if self.config.fp8:
-                            inner_quantization_context = get_fp8_context(
-                                self.config, layer.layer_number - 1
-                            )
-                        # TODO: check if fp4 is supported in this case
-                        elif self.config.fp4:
-                            inner_quantization_context = get_fp4_context(
-                                self.config, layer.layer_number - 1
-                            )
+                    ple = getattr(layer, "per_layer_embedding", None)
+                    if ple is not None:
+                        previous_ple_state = ple.capture_checkpoint_state()
+                        ple.restore_checkpoint_state(ple_states[index])
+                    try:
+                        if use_inner_quantization_context:
+                            if self.config.fp8:
+                                inner_quantization_context = get_fp8_context(self.config, layer.layer_number - 1)
+                            elif self.config.fp4:
+                                inner_quantization_context = get_fp4_context(self.config, layer.layer_number - 1)
+                            else:
+                                inner_quantization_context = nullcontext()
                         else:
                             inner_quantization_context = nullcontext()
-                    else:
-                        inner_quantization_context = nullcontext()
-
-                    with inner_quantization_context:
-                        hidden_states, context = layer(
-                            hidden_states=hidden_states,
-                            attention_mask=attention_mask,
-                            context=context,
-                            context_mask=context_mask,
-                            rotary_pos_emb=rotary_pos_emb,
-                            attention_bias=attention_bias,
-                            inference_context=None,
-                            packed_seq_params=packed_seq_params,
-                            padding_mask=padding_mask,
-                            input_ids=input_ids,
-                        )
-                return hidden_states, context
-
+                        with inner_quantization_context:
+                            hidden_states, context = layer(hidden_states=hidden_states, attention_mask=attention_mask, context=context, context_mask=context_mask, rotary_pos_emb=rotary_pos_emb, attention_bias=attention_bias, inference_context=None, packed_seq_params=packed_seq_params, padding_mask=padding_mask, input_ids=input_ids)
+                    finally:
+                        if ple is not None:
+                            ple.restore_checkpoint_state(previous_ple_state)
+                return (hidden_states, context)
             return custom_forward
 
         def checkpoint_handler(forward_func):
             """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
-            # TODO: check if fp4 is supported in this case
             if self.config.fp8 or self.config.fp4:
-                return te_checkpoint(
-                    forward_func,
-                    self.config.distribute_saved_activations,
-                    tensor_parallel.random.get_cuda_rng_tracker,
-                    self.pg_collection.tp,
-                    hidden_states,
-                    attention_mask,
-                    context,
-                    context_mask,
-                    *rotary_pos_emb,
-                    padding_mask,
-                )
+                return te_checkpoint(forward_func, self.config.distribute_saved_activations, tensor_parallel.random.get_cuda_rng_tracker, self.pg_collection.tp, hidden_states, attention_mask, context, context_mask, *rotary_pos_emb, padding_mask)
             else:
-                return tensor_parallel.checkpoint(
-                    forward_func,
-                    self.config.distribute_saved_activations,
-                    hidden_states,
-                    attention_mask,
-                    context,
-                    context_mask,
-                    *rotary_pos_emb,
-                    padding_mask,
-                )
-
+                return tensor_parallel.checkpoint(forward_func, self.config.distribute_saved_activations, hidden_states, attention_mask, context, context_mask, *rotary_pos_emb, padding_mask)
         if self.config.recompute_method == 'uniform':
-            # Uniformly divide the total number of Transformer layers and checkpoint
-            # the input activation of each divided chunk.
-            # A method to further reduce memory usage reducing checkpoints.
             layer_idx = 0
             while layer_idx < self.num_layers_per_pipeline_rank:
-                chunk_end = min(
-                    layer_idx + self.config.recompute_num_layers, self.num_layers_per_pipeline_rank
-                )
+                chunk_end = min(layer_idx + self.config.recompute_num_layers, self.num_layers_per_pipeline_rank)
                 hidden_states, context = checkpoint_handler(custom(layer_idx, chunk_end))
-
-                # Feature extraction for uniform recompute: collect at end of each chunk
-                # Note: Only the last layer of each chunk can have features collected
                 for idx in range(layer_idx, chunk_end):
-                    if (idx + layer_offset) in extract_layer_indices:
-                        # For uniform recompute, we can only get features at chunk boundaries
-                        # Limitation: for fine-grained extraction, use 'block'
+                    if idx + layer_offset in extract_layer_indices:
                         if idx == chunk_end - 1:
                             intermediate_hidden_states.append(hidden_states)
-
                 layer_idx += self.config.recompute_num_layers
-
         elif self.config.recompute_method == 'block':
-            # Checkpoint the input activation of only a set number of individual
-            # Transformer layers and skip the rest.
-            # A method fully use the device memory removing redundant re-computation.
             recompute_skip_num_layers = 0
             for layer_idx in range(self.num_layers_per_pipeline_rank):
-                # Skip recomputation when input grad computation is not needed.
-                # Need to have at least one input tensor with gradient computation
-                # for re-enterant autograd engine.
-                # TODO: check if fp4 is supported in this case
-                if (self.config.fp8 or self.config.fp4) and not hidden_states.requires_grad:
+                if (self.config.fp8 or self.config.fp4) and (not hidden_states.requires_grad):
                     recompute_skip_num_layers += 1
-                if (
-                    layer_idx >= recompute_skip_num_layers
-                    and layer_idx < self.config.recompute_num_layers + recompute_skip_num_layers
-                ):
+                if layer_idx in _relax_checkpoint_mask if _relax_checkpoint_mask is not None else layer_idx >= recompute_skip_num_layers and layer_idx < self.config.recompute_num_layers + recompute_skip_num_layers:
                     hidden_states, context = checkpoint_handler(custom(layer_idx, layer_idx + 1))
                 else:
-                    hidden_states, context = custom(layer_idx, layer_idx + 1)(
-                        hidden_states, attention_mask, context, context_mask, *rotary_pos_emb
-                    )
-
-                # Feature extraction: collect hidden states at specified global layer indices
-                if (layer_idx + layer_offset) in extract_layer_indices:
+                    hidden_states, context = custom(layer_idx, layer_idx + 1)(hidden_states, attention_mask, context, context_mask, *rotary_pos_emb)
+                if layer_idx + layer_offset in extract_layer_indices:
                     intermediate_hidden_states.append(hidden_states)
         else:
-            raise ValueError("Invalid activation recompute method.")
-
-        # Return intermediate hidden states if feature extraction was requested
+            raise ValueError('Invalid activation recompute method.')
         if len(extract_layer_indices) > 0:
-            return hidden_states, intermediate_hidden_states
-
+            return (hidden_states, intermediate_hidden_states)
         return hidden_states
+
 
     def set_input_tensor(self, input_tensor: Tensor):
         """Set input tensor to be used instead of forward()'s input.

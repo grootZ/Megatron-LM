@@ -502,10 +502,12 @@ class MCoreLoadPlanner(DefaultLoadPlanner):
     def _validate_global_shapes(self, metadata, sharded_tensors):
         for sh_ten in sharded_tensors:
             if sh_ten.key not in metadata.state_dict_metadata:
-                raise KeyError(
-                    f"{sh_ten.key} from model not in state dict:"
-                    f" {sorted(metadata.state_dict_metadata.keys())}"
-                )
+                # raise KeyError(
+                #     f"{sh_ten.key} from model not in state dict:"
+                #     f" {sorted(metadata.state_dict_metadata.keys())}"
+                # )
+                print(f"{sh_ten.key} from model not in state dict, will skip")
+                continue
             loaded_shape = metadata.state_dict_metadata[sh_ten.key].size
             expected_shape = sh_ten.global_shape
             if loaded_shape != expected_shape:
@@ -529,7 +531,7 @@ class MCoreLoadPlanner(DefaultLoadPlanner):
         tensor_metadata = self.metadata.state_dict_metadata
         metadata_with_sizes = [
             (tensor_metadata[key], tensor_metadata[key].size, sharded_tensor)
-            for key, sharded_tensor in self.allow_shape_mismatch_sharded_tensors.items()
+            for key, sharded_tensor in self.allow_shape_mismatch_sharded_tensors.items() if key in tensor_metadata
         ]
         try:
             # Temporarily set sizes to expected shapes
@@ -652,7 +654,12 @@ class TorchDistSaveShardedStrategy:
 
     def save(self, sharded_state_dict: ShardedStateDict, checkpoint_dir: Path):
         """Sync save always uses the built-in implementation."""
-        async_request = self.async_save(sharded_state_dict, checkpoint_dir, async_strategy="mcore")
+        bounded = os.environ.get("MEGATRON_SYNC_SAVE_BOUNDED_STAGING", "0")
+        if bounded not in {"0", "1"}:
+            raise ValueError("MEGATRON_SYNC_SAVE_BOUNDED_STAGING must be 0 or 1")
+        async_request = self.async_save(
+            sharded_state_dict, checkpoint_dir, async_strategy="mcore", _synchronous=bounded == "1"
+        )
         async_request.execute_sync()
         del async_request
 
@@ -661,6 +668,8 @@ class TorchDistSaveShardedStrategy:
         sharded_state_dict: ShardedStateDict,
         checkpoint_dir: Path,
         async_strategy: str = "nvrx",
+        *,
+        _synchronous: bool = False,
     ) -> AsyncRequest | NVRxAsyncRequest:
         """Translates MCore ShardedTensors to PyT ShardedTensors & saves in PyT Distributed format.
 
@@ -698,6 +707,9 @@ class TorchDistSaveShardedStrategy:
             checkpointable_metadata_cache = modules["CheckpointMetadataCache"]
 
         async_writer_kwargs = {}
+        if _synchronous:
+            assert async_strategy == "mcore", "Bounded synchronous staging requires the MCore writer"
+            async_writer_kwargs["synchronous"] = True
         state_dict_saver_kwargs = {}
 
         if async_strategy == "nvrx":
@@ -899,6 +911,7 @@ class TorchDistLoadShardedStrategy:
             planner=MCoreLoadPlanner(
                 shapes_validation_sharded_tensors=flexible_shape_sharded_tensors,
                 allow_shape_mismatch_sharded_tensors=allow_shape_mismatch_sharded_tensors,
+                allow_partial_load=True,
                 flatten_state_dict=False,
                 flatten_sharded_tensors=False,
             ),

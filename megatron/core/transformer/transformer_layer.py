@@ -276,10 +276,14 @@ class TransformerLayerSubmodules:
             in the `sharded_state_dict` method.
     """
 
+    per_layer_embedding: Union[ModuleSpec, type] = IdentityOp
+    """Optional module added to the residual streams before the self-attention site
+    (Qwen4-Exp per-layer n-gram embedding). Only consumed by HyperConnectionTransformerLayer."""
     input_layernorm: LayerNormBuilder = IdentityOp
     self_attention_hyper_connection: Union[ModuleSpec, type] = IdentityOp
     self_attention: Union[ModuleSpec, type] = IdentityOp
     self_attn_bda: Union[ModuleSpec, type] = IdentityFuncOp
+    post_self_attn_layernorm: Union[ModuleSpec, type] = IdentityOp
 
     pre_cross_attn_layernorm: LayerNormBuilder = IdentityOp
     cross_attention_hyper_connection: Union[ModuleSpec, type] = IdentityOp
@@ -290,6 +294,7 @@ class TransformerLayerSubmodules:
     mlp_hyper_connection: Union[ModuleSpec, type] = IdentityOp
     mlp: MlpBuilder | type[IdentityOp] = IdentityOp
     mlp_bda: Union[ModuleSpec, type] = IdentityFuncOp
+    post_mlp_layernorm: Union[ModuleSpec, type] = IdentityOp
 
     # Mapping for sharded tensor keys to be applied in `sharded_state_dict` method
     sharded_state_dict_keys_map: Dict[str, str] = field(default_factory=dict)
@@ -398,6 +403,13 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         # [Module 3: BiasDropoutFusion]
         self.self_attn_bda = build_module(submodules.self_attn_bda)
 
+        self.post_self_attn_layernorm = build_module(
+            submodules.post_self_attn_layernorm,
+            config=self.config,
+            hidden_size=self.config.hidden_size,
+            eps=self.config.layernorm_epsilon,
+        )
+
         # [Module 4: Post SelfAttention] Optional Layernorm after self-attn
         self.pre_cross_attn_layernorm = submodules.pre_cross_attn_layernorm(
             config=self.config,
@@ -473,6 +485,13 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         self.mlp_bda = build_module(submodules.mlp_bda)
 
         self.is_moe_layer = isinstance(self.mlp, MoELayer)
+
+        self.post_mlp_layernorm = build_module(
+            submodules.post_mlp_layernorm,
+            config=self.config,
+            hidden_size=self.config.hidden_size,
+            eps=self.config.layernorm_epsilon,
+        )
 
         # Cache whether these optional layernorms are materialized. The split hybrid mHC
         # recompute and fine-grained activation-offloading paths share these predicates.
@@ -799,6 +818,10 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
                 attention_output_with_bias[0]
             )
 
+        attention_output, attention_output_bias = attention_output_with_bias
+        attention_output = self.post_self_attn_layernorm(attention_output)
+        attention_output_with_bias = (attention_output, attention_output_bias)
+
         # TODO: could we move `bias_dropout_add_exec_handler` itself
         # inside the module provided in the `bias_dropout_add_spec` module?
         nvtx_range_push(suffix="self_attn_bda")
@@ -859,6 +882,13 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
 
     @copy_signature(_forward_attention)
     def forward(self, *args, **kwargs):
+        if getattr(self.config, "_relax_qwen35_optimized", False):
+            from relax.models.qwen3_5.layer_recompute import layer_context
+            with layer_context(self, kwargs.get("packed_seq_params")):
+                return self._forward_with_recompute_state(*args, **kwargs)
+        return self._forward_with_recompute_state(*args, **kwargs)
+
+    def _forward_with_recompute_state(self, *args, **kwargs):
         """
         Perform a forward pass through the transformer layer.
 
@@ -1065,10 +1095,28 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
             )
             mlp_output_with_bias = (mlp_output, mlp_bias)
 
+        mlp_output, mlp_output_bias = mlp_output_with_bias
+        mlp_output = self.post_mlp_layernorm(mlp_output)
+        mlp_output_with_bias = (mlp_output, mlp_output_bias)
+
         nvtx_range_pop(suffix="mlp")
         return mlp_output_with_bias, residual
 
     def _forward_mlp(
+        self,
+        hidden_states: Tensor,
+        inference_context: BaseInferenceContext | None = None,
+        padding_mask: Tensor | None = None,
+        input_ids: Optional[Tensor] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+    ) -> Tensor | list[Tensor | None]:
+        if getattr(self, "_relax_qsa_attention_retained", False):
+            from relax.models.qwen3_8.qsa_attention_recompute import retained_mlp
+
+            return retained_mlp(self, hidden_states, inference_context, padding_mask, input_ids, packed_seq_params, native_forward=TransformerLayer._relax_native_forward_mlp)
+        return TransformerLayer._relax_native_forward_mlp(self, hidden_states, inference_context, padding_mask, input_ids, packed_seq_params)
+
+    def _relax_native_forward_mlp(
         self,
         hidden_states: Tensor,
         inference_context: BaseInferenceContext | None = None,
@@ -1988,6 +2036,7 @@ class HyperConnectionTransformerLayer(TransformerLayer):
         pp_layer_offset: Optional[int] = None,
         is_mtp_layer: bool = False,
         name: str | None = None,
+        add_layer_offset: bool = True,
     ):
         super().__init__(
             config=config,
@@ -1996,8 +2045,9 @@ class HyperConnectionTransformerLayer(TransformerLayer):
             hidden_dropout=hidden_dropout,
             pg_collection=pg_collection,
             vp_stage=vp_stage,
-            pp_layer_offset=pp_layer_offset,
             is_mtp_layer=is_mtp_layer,
+            add_layer_offset=add_layer_offset,
+            pp_layer_offset=pp_layer_offset,
             name=name,
         )
 
@@ -2025,6 +2075,14 @@ class HyperConnectionTransformerLayer(TransformerLayer):
         self.mlp_hyper_connection = build_module(
             submodules.mlp_hyper_connection, config=self.config, layer_number=self.layer_number
         )
+
+        # Optional per-layer embedding (Qwen4-Exp PLE) added to the n-stream residual before
+        # the self-attention hyper connection reads it.
+        self.per_layer_embedding = build_module(
+            submodules.per_layer_embedding, config=self.config, layer_number=self.layer_number
+        )
+        if isinstance(self.per_layer_embedding, IdentityOp):
+            self.per_layer_embedding = None
 
         self._validate_mhc_recompute_attn_cuda_graph_split()
 
@@ -2292,6 +2350,11 @@ class HyperConnectionTransformerLayer(TransformerLayer):
         """Forward attention with hyper connection pre/post processing on self-attention."""
         inference_context = deprecate_inference_params(inference_context, inference_params)
 
+        if self.per_layer_embedding is not None:
+            nvtx_range_push(suffix="per_layer_embedding")
+            hidden_states = hidden_states + self.per_layer_embedding(hidden_states)
+            nvtx_range_pop(suffix="per_layer_embedding")
+
         nvtx_range_push(suffix="self_attention_hyper_connection")
         hidden_states, self_attn_h_res, self_attn_hc_h_post, residual = (
             self.self_attention_hyper_connection(
@@ -2376,6 +2439,21 @@ class HyperConnectionTransformerLayer(TransformerLayer):
         return hidden_states, context
 
     def _forward_mlp(
+        self,
+        hidden_states,
+        inference_context=None,
+        padding_mask=None,
+        input_ids=None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+        mhc_recompute_manager: Optional['MHCCheckpointManager'] = None,
+    ):
+        if getattr(self, "_relax_qsa_attention_retained", False):
+            from relax.models.qwen3_8.qsa_attention_recompute import retained_mlp
+
+            return retained_mlp(self, hidden_states, inference_context, padding_mask, input_ids, packed_seq_params, mhc_recompute_manager, native_forward=HyperConnectionTransformerLayer._relax_native_forward_mlp)
+        return HyperConnectionTransformerLayer._relax_native_forward_mlp(self, hidden_states, inference_context, padding_mask, input_ids, packed_seq_params, mhc_recompute_manager)
+
+    def _relax_native_forward_mlp(
         self,
         hidden_states,
         inference_context=None,
@@ -3129,6 +3207,20 @@ class MoETransformerLayer(TransformerLayer):
         return out
 
     def _forward_mlp(
+        self,
+        hidden_states,
+        inference_context=None,
+        padding_mask=None,
+        input_ids=None,
+        packed_seq_params=None,
+    ):
+        if getattr(self, "_relax_qsa_attention_retained", False):
+            from relax.models.qwen3_8.qsa_attention_recompute import retained_mlp
+
+            return retained_mlp(self, hidden_states, inference_context, padding_mask, input_ids, packed_seq_params, native_forward=MoETransformerLayer._relax_native_forward_mlp)
+        return MoETransformerLayer._relax_native_forward_mlp(self, hidden_states, inference_context, padding_mask, input_ids, packed_seq_params)
+
+    def _relax_native_forward_mlp(
         self,
         hidden_states,
         inference_context=None,

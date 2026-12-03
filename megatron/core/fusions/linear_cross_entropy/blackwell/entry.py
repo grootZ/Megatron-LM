@@ -2,6 +2,7 @@
 
 import logging
 import os
+import sys
 import typing
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -36,6 +37,16 @@ try:
             default=int(os.environ.get("LCE_FWD_VOCAB_SPLIT_SIZE", 512 * 6))
         )
 
+    def _qwen35_recipe_active():
+        recipe = sys.modules.get("relax.models.qwen3_5.recipe")
+        return recipe is not None and recipe.active()
+
+    def _backward_vocab_split():
+        if _qwen35_recipe_active():
+            from relax.models.qwen3_5.loss_config import VOCAB_PER_SPLIT
+            return VOCAB_PER_SPLIT
+        return int(os.environ.get("LCE_BWD_VOCAB_SPLIT_SIZE", 512 * 6))
+
     @dataclass
     class BwdConfig:
         """
@@ -44,7 +55,7 @@ try:
 
         _bwd_kernel: typing.Dict[str, cute.kernel] = field(default_factory=dict)
         _vocab_per_split: int = field(
-            default=int(os.environ.get("LCE_BWD_VOCAB_SPLIT_SIZE", 512 * 6))
+            default_factory=_backward_vocab_split
         )
         _backward_method: utils.BackwardMethodEnum = field(
             default=utils.BackwardMethodEnum.kDlogitsSplitN
@@ -157,9 +168,15 @@ try:
                 _logprobs.zero_()
         assert _max.is_contiguous() and _accu.is_contiguous() and _logprobs.is_contiguous()
 
-        triton_kernels.get_num_valid_tokens[(1,)](
-            num_tokens, ignore_index, labels_view, labels_view.stride(0), num_valid_tokens
-        )
+        if _qwen35_recipe_active():
+            triton_kernels.get_num_valid_tokens.fn[(1,)](
+                num_tokens, ignore_index, labels_view, labels_view.stride(0), num_valid_tokens,
+                BLOCK_SIZE_M=2048, num_warps=32, num_stages=3,
+            )
+        else:
+            triton_kernels.get_num_valid_tokens[(1,)](
+                num_tokens, ignore_index, labels_view, labels_view.stride(0), num_valid_tokens
+            )
 
         # need to compile the kernel for the first time
         hidden_packed = from_dlpack(

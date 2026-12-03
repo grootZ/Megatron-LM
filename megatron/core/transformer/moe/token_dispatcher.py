@@ -1138,9 +1138,15 @@ class _HybridEPManager(_DispatchManager):
         if self.config.moe_hybridep_pad_variable_tokens:
             # Use the actual tp_ep max so all ranks in the MoE communication
             # group pass the same token count to HybridEP.
-            max_num_tokens_across_ep = torch.tensor(
-                [num_tokens], device=routing_map.device, dtype=torch.long
-            )
+            if self.config.context_parallel_size > 1:
+                # Avoid a pre-collective H2D stream synchronization during CP recompute.
+                max_num_tokens_across_ep = torch.full(
+                    (1,), num_tokens, device=routing_map.device, dtype=torch.long
+                )
+            else:
+                max_num_tokens_across_ep = torch.tensor(
+                    [num_tokens], device=routing_map.device, dtype=torch.long
+                )
             torch.distributed.all_reduce(
                 max_num_tokens_across_ep, op=torch.distributed.ReduceOp.MAX, group=self.group
             )
@@ -1962,7 +1968,12 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
             self.cudagraph_attrs = ['_comm_manager.token_probs', '_comm_manager.token_indices']
         elif self.config.moe_flex_dispatcher_backend == "deepepv2":
             assert self.tp_size * self.ep_size > 1, "DeepEP v2 dispatcher requires TPxEP > 1"
-            self._comm_manager = _DeepepV2Manager(
+            manager_class = _DeepepV2Manager
+            if getattr(self.config, "_relax_qwen35_optimized", False):
+                from relax.models.qwen3_5.deepep_expanded import ExpandedManager
+
+                manager_class = ExpandedManager
+            self._comm_manager = manager_class(
                 group=self.tp_ep_group,
                 num_local_experts=self.num_local_experts,
                 router_topk=self.tp_size * self.config.moe_router_topk,

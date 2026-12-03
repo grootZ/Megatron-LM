@@ -1,6 +1,7 @@
 # Copyright (c) 2025, NVIDIA CORPORATION and Alibaba PAI. All rights reserved.
+import os
 from collections import defaultdict
-from typing import Dict
+from typing import Callable, Dict
 
 import torch
 
@@ -76,6 +77,14 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         self.overlap_cpu_optimizer_d2h_h2d = overlap_cpu_optimizer_d2h_h2d
         self.param_update_in_fp32 = param_update_in_fp32
         self.sub_optimizer_kwargs = kwargs
+        # Optional parameter-local replacement for CPU master -> GPU copy-back.
+        # Callbacks enqueue work on the current _h2d_stream; the existing event
+        # below fences their work before the training stream consumes weights.
+        # Keep this instance mapping outside _init_sub_optimizers: state loading
+        # rebuilds sub-optimizers, but does not replace the callback contract.
+        self._param_copy_back_gpu_callbacks: Dict[
+            torch.Tensor, Callable[[torch.Tensor, torch.Tensor], None]
+        ] = {}
 
         self._init_sub_optimizers()
         self._register_load_state_dict_hooks()
@@ -121,7 +130,11 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 with torch.cuda.stream(self._h2d_stream):
                     for param in _param_generator(optimizer):
                         gpu_param = self.cpu_copys_map_gpu_param[param]
-                        gpu_param.data.copy_(param.data, non_blocking=True)
+                        callback = self._param_copy_back_gpu_callbacks.get(gpu_param)
+                        if callback is None:
+                            gpu_param.data.copy_(param.data, non_blocking=True)
+                        else:
+                            callback(gpu_param, param)
                 self._h2d_stream.record_event().wait(torch.cuda.current_stream())
 
             return param_copy_back_gpu_hook
@@ -225,8 +238,8 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
 
     @staticmethod
     def build_cpu_optimizer_list(cpu_optimizer_cls, cpu_param_groups):
-        """Build several cpu optimizers to enable overlap. Currently we naively
-        assign each parameter to an individual optimizer.
+        """Group expert parameters by RELAX_EXPERT_CPU_ADAM_BATCH_SIZE (default 16).
+        Dense parameters always use individual optimizers.
 
         Args:
             cpu_optimizer_cls (Type[torch.optim.Optimizer]): A torch optimizer class
@@ -242,13 +255,23 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             params = group_defaults.pop("params")
             if isinstance(params, torch.Tensor):
                 params = [params]
-            for param in params:
+            batch_size = 1
+            if group.get("is_expert_parallel", False):
+                batch_size = int(os.getenv("RELAX_EXPERT_CPU_ADAM_BATCH_SIZE", "16"))
+                if batch_size < 1:
+                    raise ValueError("RELAX_EXPERT_CPU_ADAM_BATCH_SIZE must be at least 1")
+            for start in range(0, len(params), batch_size):
                 _cpu_param_group = group_defaults.copy()
-                _cpu_param_group["params"] = [param]
+                _cpu_param_group["params"] = params[start : start + batch_size]
                 cpu_optimizers.append(cpu_optimizer_cls([_cpu_param_group]))
         return cpu_optimizers
 
     def _get_sub_optimizer_param_groups(self, offload_fraction: float):
+        import warnings
+        warnings.warn(
+            "CPU offload optimizer init can be very slow (potentially minutes) for "
+            "large MoE models due to per-parameter pinned-memory allocation and H2D copies."
+        )
         params = []
         for group in self.param_groups:
             params.extend(group["params"])
@@ -276,6 +299,8 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                     cpu_copy = True
                 if self.param_update_in_fp32 and param.dtype != torch.float32:
                     param = param.detach().clone().float()
+                    if cpu_copy and self.pin_cpu_params:
+                        param = param.pin_memory()
                     param_to_fp32_param[orig_param] = param
 
                 if cpu_copy:
@@ -370,11 +395,11 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         if not self.param_update_in_fp32:
             return
         for param, v in self.state.items():
-            # Native FP32 params do not need a separate master parameter and are
-            # intentionally absent from param_to_fp32_param.
-            fp32_param = self.param_to_fp32_param.get(param)
-            if fp32_param is not None:
-                fp32_param.data.copy_(v["master_param"])
+            # Native FP32 params also have a separate CPU copy when offloaded.
+            # Restore the parameter actually owned by the sub-optimizer, including
+            # that copy, after distributed checkpoint loading replaces master_param.
+            inner_param = self.param_to_inner_param[param]
+            inner_param.data.copy_(v["master_param"])
 
     def update_fp32_param_by_new_param(self):
         """
@@ -382,6 +407,16 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         """
         for param, fp32_param in self.param_to_fp32_param.items():
             fp32_param.data.copy_(param)
+        # Params that are already fp32 never get an entry in param_to_fp32_param
+        # (see _get_sub_optimizer_param_groups), so the loop above misses their CPU
+        # snapshot. That snapshot is taken at construction time and copied back over
+        # the model param by the post-step hook, which silently reverts anything
+        # written afterwards -- a checkpoint load, most obviously -- to the values the
+        # model was initialised with. For non-fp32 params the two maps share one
+        # tensor, so this loop only needs to cover the rest.
+        for param, cpu_copy in self.gpu_params_map_cpu_copy.items():
+            if param not in self.param_to_fp32_param:
+                cpu_copy.data.copy_(param)
 
     def _register_load_state_dict_hooks(self):
         def pre_load_state_dict_hook(self, state_dict):

@@ -584,6 +584,11 @@ class Attention(MegatronModule, ABC):
         **extra_kwargs,
     ):
         """Run the configured core attention module."""
+        if getattr(self.config, "_relax_qwen35_optimized", False):
+            from relax.models.qwen3_5.attention import forward
+            return forward(self.core_attention, query, key, value, attention_mask,
+                           attn_mask_type=attn_mask_type, attention_bias=attention_bias,
+                           packed_seq_params=packed_seq_params, **extra_kwargs)
         return apply_module(self.core_attention)(
             query,
             key,
@@ -1534,7 +1539,11 @@ class Attention(MegatronModule, ABC):
             )
             out = output.transpose(0, 1).contiguous()
             context_layer = out.view(out.size(0), out.size(1), -1)
-            output, bias = apply_module(self.linear_proj)(context_layer)
+            if getattr(self.config, "_relax_qwen35_optimized", False):
+                from relax.models.qwen3_5.projection_hooks import run_projection
+                output, bias = run_projection(self.linear_proj, context_layer, apply_module(self.linear_proj))
+            else:
+                output, bias = apply_module(self.linear_proj)(context_layer)
             if back_to_input_converter is not None:
                 output = back_to_input_converter.convert(
                     output, seq_dim=0, sequence_parallel=self.config.sequence_parallel
@@ -1659,7 +1668,7 @@ class Attention(MegatronModule, ABC):
             if inference_context is None or inference_context.is_static_batching():
                 # Static batching attention kernel.
                 with core_attn_manager as query:
-                    core_attn_out = apply_module(self.core_attention)(
+                    core_attn_out = self._run_core_attention(
                         query,
                         key,
                         value,
@@ -1728,7 +1737,11 @@ class Attention(MegatronModule, ABC):
         nvtx_range_push(suffix="linear_proj")
         attn_proj_manager = off_interface(self.offload_attn_proj, core_attn_out, "attn_proj")
         with attn_proj_manager as core_attn_out:
-            output, bias = apply_module(self.linear_proj)(core_attn_out)
+            if getattr(self.config, "_relax_qwen35_optimized", False):
+                from relax.models.qwen3_5.projection_hooks import run_projection
+                output, bias = run_projection(self.linear_proj, core_attn_out, apply_module(self.linear_proj))
+            else:
+                output, bias = apply_module(self.linear_proj)(core_attn_out)
         output = attn_proj_manager.group_offload(output, forced_released_tensors=[core_attn_out])
         nvtx_range_pop(suffix="linear_proj")
 
@@ -1740,8 +1753,14 @@ class Attention(MegatronModule, ABC):
         self.pg_collection.cp = _orig_cp_group
         return output, bias
 
-    @jit_fuser
     def _apply_output_gate(self, x, gate):
+        if getattr(self.config, "_relax_qwen35_optimized", False):
+            from relax.models.qwen3_5.attention_gate import compact_gate
+            gate = compact_gate(gate)
+        return self._apply_output_gate_native(x, gate)
+
+    @jit_fuser
+    def _apply_output_gate_native(self, x, gate):
         x_dtype = x.dtype
         gate = gate.contiguous()
         gate = gate.view(*x.shape)
@@ -1949,166 +1968,101 @@ class SelfAttention(Attention):
                 "TP",
             )
 
-    def get_query_key_value_tensors(
-        self,
-        hidden_states: Tensor,
-        key_value_states: Tensor | None = None,
-        output_gate: bool = False,
-        head_wise_gate: bool = False,
-        split_qkv: bool = True,
-    ) -> (
-        tuple[Tensor, Tensor, Tensor, Tensor, Tensor]
-        | tuple[Tensor, Tensor, Tensor, Tensor]
-        | tuple[Tensor, Tensor, Tensor]
-        | tuple[Tensor, list[int]]
-    ):
+    def get_query_key_value_tensors(self, hidden_states: Tensor, key_value_states: Tensor | None=None, output_gate: bool=False, head_wise_gate: bool=False, split_qkv: bool=True) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor] | tuple[Tensor, Tensor, Tensor, Tensor] | tuple[Tensor, Tensor, Tensor] | tuple[Tensor, list[int]]:
+        from relax.utils.env import Envs
+        if Envs.RELAX_QWEN38_QSA_ROUTED_QKV:
+            from relax.models.qwen3_8.qsa_routed_qkv import forward
+
+            return forward(self, hidden_states, key_value_states, output_gate, head_wise_gate, split_qkv)
+        return self._relax_native_get_query_key_value_tensors(hidden_states, key_value_states, output_gate, head_wise_gate, split_qkv)
+
+    def _relax_native_get_query_key_value_tensors(self, hidden_states: Tensor, key_value_states: Tensor | None=None, output_gate: bool=False, head_wise_gate: bool=False, split_qkv: bool=True) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor] | tuple[Tensor, Tensor, Tensor, Tensor] | tuple[Tensor, Tensor, Tensor] | tuple[Tensor, list[int]]:
         """
         Derives `query`, `key` and `value` tensors from `hidden_states`.
         If `output_gate` is True, also returns a per-head head_dim gate.
         If `head_wise_gate` is True, also returns a per-head scalar gate.
         If `split_qkv=False`, returns the unsplit mixed_qkv tensor.
         """
+        if getattr(self, '_qwen_qkv_fused', False):
+            from relax.models.qwen3_5.qkv_transform import _supported as _qwen_extract_supported
+            from relax.models.qwen3_5.ops.qkv_extract import Extract
+            _qwen_extract = Extract.apply
         if head_wise_gate:
             assert split_qkv and self.config.head_wise_attn_gate
-        # If no output gate: Attention heads [sq, b, h] --> [sq, b, ng * (np/ng + 2) * hn)]
-        # If have output gate: Attention heads [sq, b, h] --> [sq, b, ng * (2 * np/ng + 2) * hn)]
-        mixed_qkv, _ = apply_module(self.linear_qkv)(hidden_states)
-
-        # Peel the trailing per-rank gate scalars before any reshape / AG.
-        # Correct only because (a) ColumnParallelLinear splits axis 0
-        # contiguously, (b) num_attention_heads % tp == 0, (c) global layout
-        # is [QKV; Gate] (preserved across dist-ckpt by
-        # apply_head_wise_attn_gate_sharded_factory). (a)+(b) checked at
-        # config / init time.
+        if getattr(self.config, "_relax_qwen35_optimized", False):
+            from relax.models.qwen3_5.projection_hooks import run_projection
+            mixed_qkv, _ = run_projection(self.linear_qkv, hidden_states, apply_module(self.linear_qkv))
+        else:
+            mixed_qkv, _ = apply_module(self.linear_qkv)(hidden_states)
+        if getattr(self, '_qwen_qkv_fused', False) and _qwen_extract_supported(self, mixed_qkv, key_value_states, output_gate, head_wise_gate, split_qkv):
+            query, key, value, gate = _qwen_extract(mixed_qkv, self._qwen_kv_pair_group)
+            if self.q_layernorm is not None:
+                query = apply_module(self.q_layernorm)(query)
+            if self.k_layernorm is not None:
+                key = apply_module(self.k_layernorm)(key)
+            if self.config.test_mode:
+                self.run_realtime_tests()
+            return (query, key, value, gate)
         head_wise_gate_states = None
         if head_wise_gate:
             gate_size = self.num_attention_heads_per_partition
-            mixed_qkv, head_wise_gate_states = torch.split(
-                mixed_qkv, [mixed_qkv.size(-1) - gate_size, gate_size], dim=-1
-            )
-            # torch.split on the last dim leaves non-contiguous views: the
-            # outer-dim stride still spans the original (QKV+gate) width, so
-            # downstream key.view(sk, b*np, hn) in dot_product_attention would
-            # fail with "view size is not compatible with input tensor's size
-            # and stride." Materialize a contiguous QKV slab here.
+            mixed_qkv, head_wise_gate_states = torch.split(mixed_qkv, [mixed_qkv.size(-1) - gate_size, gate_size], dim=-1)
             mixed_qkv = mixed_qkv.contiguous()
-        num_query_heads_per_group = (
-            self.num_attention_heads_per_partition // self.num_query_groups_per_partition
-        )
+        num_query_heads_per_group = self.num_attention_heads_per_partition // self.num_query_groups_per_partition
         num_qkv_heads_per_group = num_query_heads_per_group + 2
         if output_gate:
             num_qkv_heads_per_group += num_query_heads_per_group
-
         assert self.config.num_query_groups is not None
         if self.config.num_query_groups < self.world_size:
-            # Note that weights are interleaved in the following manner:
-            # q1 q2 k1 v1 | q3 q4 k2 v2 | q5 q6 k3 v3 | ...
-            # When tp_size > num_kv_heads, we split "q1 q2 k1 v1" over multiple
-            # ranks, so a rank does not have a clean partitioning of just the q_heads
-            # it needs. Instead, we perform the following steps:
-            # 1. Assemble the full "q1 q2 k1 v1 | q3 q4 k2 v2 | q5 q6 k3 v3 | ..."
-            #    through an AG.
-            # 2. Pull out the right slice (e.g., "q1 q2 k1 v1" or "q3 q4 k2 v2").
-            # 3. Split q_heads (e.g., q1, q2), k_heads (e.g., k1), v_heads (e.g., v1).
-            # 4. Further index into query to get only the q_heads that this rank is
-            #    responsible for (e.g., q1).
-            # The block of code below performs steps 1 and 2.
-            mixed_qkv = all_gather_last_dim_from_tensor_parallel_region(
-                mixed_qkv, group=self.pg_collection.tp
-            )
-            idx = get_pg_rank(self.pg_collection.tp) // (
-                self.world_size // self.config.num_query_groups
-            )
-            size = mixed_qkv.size()[-1] // self.config.num_query_groups
-            mixed_qkv = mixed_qkv[:, :, idx * size : (idx + 1) * size]
-
-        # If no output gate: [sq, b, hp] --> [sq, b, ng, (np/ng + 2) * hn]
-        # If have output gate: [sq, b, hp] --> [sq, b, ng, (2 * np/ng + 2) * hn]
-        new_tensor_shape = mixed_qkv.size()[:-1] + (
-            self.num_query_groups_per_partition,
-            num_qkv_heads_per_group * self.hidden_size_per_attention_head,
-        )
+            if hasattr(self, '_qwen_kv_pair_group'):
+                mixed_qkv = all_gather_last_dim_from_tensor_parallel_region(mixed_qkv, group=self._qwen_kv_pair_group)
+            else:
+                mixed_qkv = all_gather_last_dim_from_tensor_parallel_region(mixed_qkv, group=self.pg_collection.tp)
+                idx = get_pg_rank(self.pg_collection.tp) // (self.world_size // self.config.num_query_groups)
+                size = mixed_qkv.size()[-1] // self.config.num_query_groups
+                mixed_qkv = mixed_qkv[:, :, idx * size:(idx + 1) * size]
+        new_tensor_shape = mixed_qkv.size()[:-1] + (self.num_query_groups_per_partition, num_qkv_heads_per_group * self.hidden_size_per_attention_head)
         mixed_qkv = mixed_qkv.view(*new_tensor_shape)
-
-        # Split the tensor into query, gate, key, and value.
         if output_gate:
             if not split_qkv:
-                raise ValueError("split_qkv not supported for gated attention yet.")
-            # If have output gate: [sq, b, ng, (2 * np/ng + 2) * hn]
-            # --> [sq, b, ng, np/ng * hn], [sq, b, ng, np/ng * hn],
-            # [sq, b, ng, hn], [sq, b, ng, hn]
-            split_arg_list = [
-                num_query_heads_per_group * self.hidden_size_per_attention_head,
-                num_query_heads_per_group * self.hidden_size_per_attention_head,
-                self.hidden_size_per_attention_head,
-                self.hidden_size_per_attention_head,
-            ]
-
+                raise ValueError('split_qkv not supported for gated attention yet.')
+            split_arg_list = [num_query_heads_per_group * self.hidden_size_per_attention_head, num_query_heads_per_group * self.hidden_size_per_attention_head, self.hidden_size_per_attention_head, self.hidden_size_per_attention_head]
             if SplitAlongDim is not None:
                 query, gate, key, value = SplitAlongDim(mixed_qkv, 3, split_arg_list)
             else:
                 query, gate, key, value = torch.split(mixed_qkv, split_arg_list, dim=3)
         else:
-            # If no output gate: [sq, b, ng, (np/ng + 2) * hn]
-            # --> [sq, b, ng, np/ng * hn], None, [sq, b, ng, hn], [sq, b, ng, hn]
-            split_arg_list = [
-                num_query_heads_per_group * self.hidden_size_per_attention_head,
-                self.hidden_size_per_attention_head,
-                self.hidden_size_per_attention_head,
-            ]
-
-            # Return unsplit mixed_qkv and split_arg_list
+            split_arg_list = [num_query_heads_per_group * self.hidden_size_per_attention_head, self.hidden_size_per_attention_head, self.hidden_size_per_attention_head]
             if not split_qkv:
-                return mixed_qkv, split_arg_list
-
+                return (mixed_qkv, split_arg_list)
             if SplitAlongDim is not None:
                 query, key, value = SplitAlongDim(mixed_qkv, 3, split_arg_list)
             else:
                 query, key, value = torch.split(mixed_qkv, split_arg_list, dim=3)
-
-        # Query [sq, b, ng, np/ng * hn] -> [sq, b, np, hn]
         query = query.reshape(query.size(0), query.size(1), -1, self.hidden_size_per_attention_head)
-
         if self.config.num_query_groups < self.world_size:
-            # query above corresponds to (num_q_heads / num_kv_heads) q_heads.
-            # Index appropriately into query to get (num_q_heads / tp_size) q_heads.
-            # This is step 4 in the list of steps above.
-            idx = get_pg_rank(self.pg_collection.tp) % (
-                self.world_size // self.config.num_query_groups
-            )
-            size = self.num_attention_heads_per_partition // (
-                self.world_size // self.config.num_query_groups
-            )
-            query = query[:, :, idx * size : (idx + 1) * size, :]
-
+            idx = get_pg_rank(self.pg_collection.tp) % (self.world_size // self.config.num_query_groups)
+            size = self.num_attention_heads_per_partition // (self.world_size // self.config.num_query_groups)
+            query = query[:, :, idx * size:(idx + 1) * size, :]
         if self.q_layernorm is not None:
             query = apply_module(self.q_layernorm)(query)
-
         if self.k_layernorm is not None:
             key = apply_module(self.k_layernorm)(key)
-
         if self.config.test_mode:
             self.run_realtime_tests()
-
         if output_gate:
-            # Gate [sq, b, ng, np/ng * hn] -> [sq, b, np, hn]
             gate = gate.reshape(*gate.shape[:2], -1, self.hidden_size_per_attention_head)
             if self.config.num_query_groups < self.world_size:
-                idx = get_tensor_model_parallel_rank() % (
-                    self.world_size // self.config.num_query_groups
-                )
-                size = self.num_attention_heads_per_partition // (
-                    self.world_size // self.config.num_query_groups
-                )
-                gate = gate[:, :, idx * size : (idx + 1) * size, :]
+                idx = get_tensor_model_parallel_rank() % (self.world_size // self.config.num_query_groups)
+                size = self.num_attention_heads_per_partition // (self.world_size // self.config.num_query_groups)
+                gate = gate[:, :, idx * size:(idx + 1) * size, :]
             if head_wise_gate:
-                return query, key, value, gate, head_wise_gate_states
-            return query, key, value, gate
-
+                return (query, key, value, gate, head_wise_gate_states)
+            return (query, key, value, gate)
         if head_wise_gate:
-            return query, key, value, head_wise_gate_states
+            return (query, key, value, head_wise_gate_states)
+        return (query, key, value)
 
-        return query, key, value
 
     def backward_dw(self) -> None:
         """Execute weight update operations"""

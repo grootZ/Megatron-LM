@@ -192,6 +192,19 @@ class _GDNBase(MegatronModule):
         self.hidden_size = config.hidden_size
         self.act_fn = config.activation_func
         self.activation = self.act_fn.__name__
+        # Output-gate activation: defaults to the conv/MLP activation (SiLU for Qwen3-Next),
+        # Qwen4-Exp gates the normalized state output with a sigmoid instead.
+        gate_activation = config.linear_attention_output_gate_activation
+        if gate_activation is None:
+            self.gate_act_fn = self.act_fn
+        elif gate_activation == "sigmoid":
+            self.gate_act_fn = torch.sigmoid
+        elif gate_activation == "silu":
+            self.gate_act_fn = F.silu
+        else:
+            raise ValueError(
+                f"Unsupported linear_attention_output_gate_activation: {gate_activation}"
+            )
         self.conv_kernel_dim = config.linear_conv_kernel_dim
         self.key_head_dim = config.linear_key_head_dim
         self.value_head_dim = config.linear_value_head_dim
@@ -394,7 +407,7 @@ class _GDNBase(MegatronModule):
         y = self.out_norm(x)
         # Output gate
         gate = gate.reshape(-1, gate.shape[-1])
-        y = y * self.act_fn(gate.float())
+        y = y * self.gate_act_fn(gate.float())
         y = y.to(x_dtype)
         return y
 
@@ -484,6 +497,65 @@ class _GDNBase(MegatronModule):
             remaining kernel inputs keyed by kernel argument name.
         """
         raise NotImplementedError
+
+    def _resolve_thd_cu_seqlens(self, packed_seq_params, seq_len_global, cp_size):
+        """Resolve and validate this micro-batch's global THD boundaries, once.
+
+        Every GDN layer is handed the same ``PackedSeqParams``, so the checks below --
+        each of which reads a device tensor from Python and therefore stalls on the
+        GPU -- only need to run for the first layer that asks. The result is cached on
+        the ``PackedSeqParams`` instance and reused while it still describes the very
+        same boundary tensors, mirroring how the CP layout routes are cached.
+
+        A cached result is reused only when all four source tensors are still the same
+        objects *and* none of them has been written in place. Identity alone would not
+        notice a caller refilling a preallocated boundary buffer, so autograd's version
+        counter -- which every in-place op bumps, and which costs a plain Python
+        attribute read -- is checked as well. Comparing values instead would reintroduce
+        the device-host sync this cache exists to remove.
+        """
+        sources = (
+            packed_seq_params.cu_seqlens_q_padded,
+            packed_seq_params.cu_seqlens_q,
+            packed_seq_params.cu_seqlens_kv_padded,
+            packed_seq_params.cu_seqlens_kv,
+        )
+        cacheable = all(t is None or not t.is_inference() for t in sources)
+        versions = tuple(None if t is None or t.is_inference() else t._version for t in sources)
+        cached = getattr(packed_seq_params, "_gdn_resolved_cu_seqlens", None)
+        if cacheable and cached is not None:
+            cached_meta, cached_sources, cached_versions, cached_value = cached
+            if (
+                cached_meta == (seq_len_global, cp_size)
+                and all(a is b for a, b in zip(cached_sources, sources))
+                and cached_versions == versions
+            ):
+                return cached_value
+
+        cu_seqlens_q = self._resolve_cu_seqlens(
+            sources[0], sources[1], seq_len_global, "cu_seqlens_q", cp_size=cp_size
+        )
+        cu_seqlens_kv = self._resolve_cu_seqlens(
+            sources[2], sources[3], seq_len_global, "cu_seqlens_kv", cp_size=cp_size
+        )
+        assert torch.equal(cu_seqlens_q, cu_seqlens_kv), (
+            "Currently only support cu_seqlens_q equals to cu_seqlens_kv, "
+            f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
+        )
+        num_packed_seqs = cu_seqlens_q.shape[0] - 1
+        assert num_packed_seqs > 0, (
+            "Number of packed sequences must be greater than 0, "
+            f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
+        )
+
+        resolved = (cu_seqlens_q, cu_seqlens_kv)
+        packed_seq_params._gdn_resolved_cu_seqlens = (
+            (seq_len_global, cp_size),
+            sources,
+            versions,
+            resolved,
+        )
+        return resolved
 
     def _resolve_cu_seqlens(
         self, cu_seqlens_padded, cu_seqlens_actual, total_seq_len, name, cp_size: int = 1
@@ -706,7 +778,7 @@ def get_parameter_local_cp(
     slices = [slice(None)] * param.dim()
     dim_size = param.size(dim=dim)
     slices[dim] = slice(cp_rank * dim_size // cp_size, (cp_rank + 1) * dim_size // cp_size)
-    param = param[slices]
+    param = param[tuple(slices)]
     return param
 
 

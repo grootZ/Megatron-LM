@@ -1330,19 +1330,13 @@ class _ParamAndGradBuffer:
                             device=torch.cuda.current_device(),
                             requires_grad=False,
                         )
-                with grad_mem_alloc_context():
-                    self.grad_data = torch.zeros(
-                        self.numel,
-                        dtype=self.grad_dtype,
-                        device=torch.cuda.current_device(),
-                        requires_grad=False,
-                    )
 
         self.grad_data_size = 0
         self.param_data_size = 0
         self.param_data_cpu = None
 
-        # Finally, map param.data and param.main_grad fields to buffers.
+        # Remap parameters before allocating a separate gradient buffer so the old
+        # parameter storage can be released without overlapping both new buffers.
         def _create_bucket(bucket_id, bucket_params, bucket_params_with_extra_main_grads):
             """
             Look up precomputed bucket indices and create a new bucket.
@@ -1374,9 +1368,6 @@ class _ParamAndGradBuffer:
                 bucket_params_with_extra_main_grads=bucket_params_with_extra_main_grads,
             )
 
-        bucket_params = []
-        bucket_params_with_extra_main_grads = []
-        cur_bucket_id = 0
         for param, param_name in params_with_names[::-1]:
             # Get parameter indices computed in previous loop.
             param_start_index, param_end_index, bucket_id = self.param_index_map[param]
@@ -1507,6 +1498,21 @@ class _ParamAndGradBuffer:
                                     "storage into DDP param_data."
                                 )
 
+        if self.grad_data is None:
+            with mem_alloc_context(), grad_mem_alloc_context():
+                self.grad_data = torch.zeros(
+                    self.numel,
+                    dtype=self.grad_dtype,
+                    device=torch.cuda.current_device(),
+                    requires_grad=False,
+                )
+
+        # Map gradients and construct buckets after all parameter storage is remapped.
+        bucket_params = []
+        bucket_params_with_extra_main_grads = []
+        cur_bucket_id = 0
+        for param, param_name in params_with_names[::-1]:
+            param_start_index, param_end_index, bucket_id = self.param_index_map[param]
             # Grad buffer always uses full-numel offsets from param_index_map.
             param.main_grad = self._get(
                 param.data.shape, param_start_index, buffer_type=BufferType.GRAD

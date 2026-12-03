@@ -227,7 +227,9 @@ except ImportError:
 try:
     from torch_memory_saver import torch_memory_saver
 
-    torch_memory_saver.hook_mode = "torch"
+    # NOTE(wuhuan): keep the default hook mode; forcing "torch" triggers
+    # 'torch.AcceleratorError: CUDA error: invalid argument' on weight updates.
+    # torch_memory_saver.hook_mode = "torch"
     HAVE_TORCH_MEMORY_SAVER = True
 except ImportError:
     HAVE_TORCH_MEMORY_SAVER = False
@@ -2552,6 +2554,12 @@ def get_model(
         config = get_model_config(model[0])
 
         ddp_config = get_megatron_ddp_config(args)
+        if getattr(args, "_relax_qwen35_optimized", False) and getattr(args, "overlap_dispatch_backward_with_experts_wgrad", False):
+            assert not getattr(args, "delay_wgrad_compute", False)
+            assert not getattr(args, "overlap_moe_expert_parallel_comm", False)
+            assert not getattr(args, "use_megatron_fsdp", False)
+            assert not getattr(args, "use_torch_fsdp2", False)
+            ddp_config.delay_wgrad_compute = True
         if not getattr(args, "use_torch_fsdp2", False):
             # In the Megatron FSDP and DDP use path, we need to initialize the bucket size.
             ddp_config.bucket_size = resolve_ddp_bucket_size(

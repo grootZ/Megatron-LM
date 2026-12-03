@@ -470,7 +470,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
                 # fp32 params.
                 elif model_param.type() == 'torch.cuda.FloatTensor':
-                    shard_model_param = model_param.view(-1)[param_range.start : param_range.end]
+                    shard_model_param = model_param.detach().view(-1)[
+                        param_range.start : param_range.end
+                    ]
                     model_fp32_params_this_group.append(model_param)
                     shard_fp32_params_this_group.append(shard_model_param)
                     tensor_parallel.copy_tensor_model_parallel_attributes(
@@ -941,6 +943,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 # TE FusedAdam will not accumulate step for empty param groups, so we need to
                 # align the step across param groups.
                 param_group["step"] = int(step)
+            if "step" in param_group and param_group["step"] is None:
+                del param_group["step"]
 
         # Grad scaler state.
         if self.grad_scaler:
@@ -1387,6 +1391,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             for dtype, gbuf_range_map_for_all_buckets in gbuf_range_maps.items():
                 buffer_numel_unpadded = self.buffers[gbuf_idx].numel_unpadded
                 # Create coalesced tensors for all state related to parameters in this buffer.
+                # These are sized to the compact (bucket-end padding stripped) layout, which is
+                # exactly what the loop below fills and what the load paths read back.
                 world_tensors = {}
                 if data_parallel_rank == 0 or return_on_all_ranks:
                     world_tensors = {
@@ -1845,10 +1851,21 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 # Note: for NVFP4, param_index_map uses unpacked (full numel)
                 # offsets, which is correct here since optimizer states
                 # (fp32_param, exp_avg, exp_avg_sq) are in unpacked space.
+
+                # Compute cumulative bucket-end padding stripped before each bucket.
+                # world_tensors has bucket-end padding stripped, but param_index_map
+                # indices include bucket-end padding. We need to adjust indices.
+                cumulative_padding_stripped = [0]  # For bucket 0, no prior padding stripped
+                for bucket in buffer.buckets[:-1]:  # All but last bucket
+                    bucket_padding = bucket.grad_data.numel() - bucket.numel_unpadded
+                    cumulative_padding_stripped.append(
+                        cumulative_padding_stripped[-1] + bucket_padding
+                    )
+
                 for model_param, (
                     param_world_start,
                     param_world_end,
-                    _,
+                    bucket_id,
                 ) in buffer.param_index_map.items():
                     try:
                         sharded_metadata = param_to_sharded_metadata[model_param]
@@ -1864,6 +1881,13 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     # Note: replica_id is exactly the same as in the model param
                     replica_id = sharded_metadata.replica_id
 
+                    # Adjust indices to account for stripped bucket-end padding.
+                    # param_world_start/end are indices in the buffer (with padding),
+                    # but world_tensors has the bucket-end padding stripped.
+                    padding_adjustment = cumulative_padding_stripped[bucket_id]
+                    adjusted_start = param_world_start - padding_adjustment
+                    adjusted_end = param_world_end - padding_adjustment
+
                     tensors = {}
                     for state_key in world_tensor_keys:
                         if state_key == 'step' or state_key == 'numel_unpadded':
@@ -1871,25 +1895,15 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                             # specifically and is read from param_groups.
                             # Numel unpadded is not needed.
                             continue
-                        state_ten = world_tensors[state_key][param_world_start:param_world_end]
-                        missing_elems_num = (param_world_end - param_world_start) - len(state_ten)
+                        assert adjusted_end <= world_tensors[state_key].numel(), (
+                            f"'{sharded_metadata.key}' range [{adjusted_start}, {adjusted_end})"
+                            f" runs past the coalesced buffer"
+                            f" ({world_tensors[state_key].numel()} elements);"
+                            f" bucket-padding adjustment is wrong."
+                        )
+                        state_ten = world_tensors[state_key][adjusted_start:adjusted_end]
 
-                        if missing_elems_num > 0:
-                            # `state_ten` is shorter than the slice which means the world_tensor
-                            # is shorter than `param_world_end` - this is a bug in the param ranges
-                            # logic. Here we can only pad this with zeros as a workaround.
-                            # TODO: this assert shouldn't hold and indicates a bug, see issue #504
-                            assert param_world_end > buffer.numel_unpadded
-
-                            logger.warning(
-                                f"'{sharded_metadata.key}' param range exceeds"
-                                f" unpadded buffer by {missing_elems_num} elements."
-                                f" It will be padded with zeros which can lead to"
-                                f" data corruption."
-                            )
-                            state_ten = torch.nn.functional.pad(state_ten, (0, missing_elems_num))
-
-                        assert len(state_ten) == param_world_end - param_world_start, (
+                        assert len(state_ten) == (param_world_end - param_world_start), (
                             len(state_ten),
                             param_world_end - param_world_start,
                         )
@@ -1947,6 +1961,32 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         data_parallel_world_size = self.data_parallel_group.size()
 
         state = self.get_parameter_state_dp_reshardable()
+        # Checkpoint-only metadata exchange: a rank can own no parameters in
+        # an entire dtype buffer, so a local tensor template need not exist.
+        local_schemas = {}
+        for gbuf_idx in range(len(self.gbuf_ranges)):
+            for dtype, buckets in state[gbuf_idx].items():
+                for bucket_idx, bucket in enumerate(buckets):
+                    local_schemas[(gbuf_idx, dtype, bucket_idx)] = {
+                        tuple(sorted(
+                            (key, value.dtype) for key, value in tensors.items()
+                            if isinstance(value, torch.Tensor) and key != 'step'
+                        )) for tensors in bucket
+                    }
+        peer_schemas = [None] * data_parallel_world_size
+        torch.distributed.all_gather_object(
+            peer_schemas, local_schemas, group=self.data_parallel_group
+        )
+        assert all(peer.keys() == local_schemas.keys() for peer in peer_schemas), (
+            'Optimizer-state bucket keys differ across DP ranks'
+        )
+        padding_schemas = {}
+        for bucket_key in local_schemas:
+            schemas = set().union(*(peer[bucket_key] for peer in peer_schemas))
+            assert len(schemas) == 1 and next(iter(schemas)), (
+                f'Invalid optimizer-state dtype schemas for bucket {bucket_key}: {schemas}'
+            )
+            padding_schemas[bucket_key] = dict(next(iter(schemas)))
         # per_bucket_numel metadata is saved separately for each TPxPP domain.
         for per_bucket_key in ('per_bucket_numel', 'per_bucket_numel_unpadded'):
             key = (
@@ -1980,10 +2020,34 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
                     # The global ckpt tensors must be fully covered.
                     # We add extra empty padding if necessary
-                    assert bucket_state, 'empty bucket encountered'
+                    if not bucket_state:
+                        schema = padding_schemas[(gbuf_idx, dtype, bucket_idx)]
+                        padding_device = self.buffers[gbuf_idx].buckets[bucket_idx].grad_data.device
+                        offset = min(data_parallel_rank * gbuf_local_numel, gbuf_world_numel_unpadded)
+                        length = min(gbuf_local_numel, gbuf_world_numel_unpadded - offset)
+                        # Keep the list slot even for a zero-length tail shard:
+                        # DCP otherwise compacts it and misaligns later buckets on load.
+                        gbuf_range_map_for_all_buckets[bucket_idx] = [{
+                            'padding': LocalNonpersistentObject(True),
+                            **{
+                                key: ShardedTensor(
+                                    f'{sharded_bucket_key}.{key}',
+                                    torch.zeros(length, dtype=state_dtype, device=padding_device),
+                                    state_dtype, (length,), (gbuf_world_numel_unpadded,), (offset,),
+                                    axis_fragmentations=None,
+                                    replica_id=(self.distributed_optimizer_instance_id, 0, 0),
+                                )
+                                for key, state_dtype in schema.items()
+                            },
+                        }]
+                        continue
 
                     # Insert padding between parameter tensors to ensure full coverage as needed.
                     all_pad_tensors = {}
+                    local_unpadded_end = max(0, min(
+                        gbuf_local_numel,
+                        gbuf_world_numel_unpadded - data_parallel_rank * gbuf_local_numel,
+                    ))
                     for i in range(-1, len(bucket_state)):
                         if i == len(bucket_state) - 1:
                             # Potential padding at the end
@@ -1995,16 +2059,13 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                             cur_param_end = 0
                         else:
                             cur_param_end = bucket_state[i]['gbuf_local_end']
-                        world_param_end = data_parallel_rank * gbuf_local_numel + cur_param_end
+                        padding_end = min(next_param_start, local_unpadded_end)
                         # Insert padding if there is a gap between next param,
                         # but not exceeding unpadded gbuf size
-                        if (
-                            next_param_start != cur_param_end
-                            and world_param_end < gbuf_world_numel_unpadded
-                        ):
+                        if padding_end > cur_param_end:
                             pad_tensors = {
                                 k: torch.empty(
-                                    next_param_start - cur_param_end, dtype=v.dtype, device=v.device
+                                    padding_end - cur_param_end, dtype=v.dtype, device=v.device
                                 )
                                 for k, v in bucket_state[i].items()
                                 if isinstance(v, torch.Tensor)
@@ -2012,7 +2073,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                             all_pad_tensors[i + 1] = {
                                 **pad_tensors,
                                 'gbuf_local_start': cur_param_end,
-                                'gbuf_local_end': next_param_start,
+                                'gbuf_local_end': padding_end,
                                 'padding': True,
                             }
 
@@ -2038,6 +2099,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                                 # The optimizer state of STEP is a 0-dim tensor and is handled
                                 # separately via param_groups, not as part of the gradient buffer.
                                 tensors[key] = LocalNonpersistentObject(tensors[key])
+                                continue
+                            if key == 'step':
                                 continue
                             assert tensors[key].shape == (gbuf_local_end - gbuf_local_start,), (
                                 tensors[key].shape,

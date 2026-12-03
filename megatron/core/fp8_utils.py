@@ -337,6 +337,15 @@ def _get_custom_recipe(quantizer_factory_python_path: str) -> Union[Fp8Recipe, F
             Transformer Engine. Please make sure you are using TE version 
             >= 2.9.0.dev0."""
         )
+
+    recipe_configurator = getattr(quantizer_factory, "configure_custom_recipe", None)
+    if recipe_configurator is not None:
+        if not callable(recipe_configurator):
+            raise ValueError(
+                "fp8 quantizer factory configure_custom_recipe attribute must be callable."
+            )
+        recipe_configurator(custom_recipe)
+
     return custom_recipe
 
 

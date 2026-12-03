@@ -9,7 +9,7 @@ from typing import Callable, Optional
 from megatron.core.utils import internal_api
 
 try:
-    from deep_ep.utils import EventHandle, EventOverlap
+    from _relax_hybrid_ep.utils import EventHandle, EventOverlap
 except ImportError:
     try:
         from deep_ep import EventHandle, EventOverlap
@@ -18,18 +18,25 @@ except ImportError:
         EventOverlap = None
 
 try:
-    from deep_ep import Buffer
+    from _relax_hybrid_ep import Buffer
 
     HAVE_DEEP_EP = True
 except ImportError:
     HAVE_DEEP_EP = False
 
-try:
-    from deep_ep import ElasticBuffer
+# Discover the isolated backend without initializing NCCL/JIT for legacy recipes.
+from importlib.util import find_spec
 
+if find_spec("_relax_deep_ep_v2") is not None:
+    ElasticBuffer = None
     HAVE_DEEP_EP_V2 = True
-except ImportError:
-    HAVE_DEEP_EP_V2 = False
+else:
+    try:
+        from deep_ep import ElasticBuffer
+
+        HAVE_DEEP_EP_V2 = True
+    except ImportError:
+        HAVE_DEEP_EP_V2 = False
 
 import torch
 
@@ -92,7 +99,10 @@ def get_elastic_buffer(
     group: torch.distributed.ProcessGroup, num_max_tokens_per_rank: int, hidden: int, num_topk: int
 ):
     """Get or create a DeepEP v2 elastic buffer for all-to-all communication."""
-    global _elastic_buffer
+    global _elastic_buffer, ElasticBuffer
+
+    if ElasticBuffer is None:
+        from _relax_deep_ep_v2 import ElasticBuffer
 
     num_bytes = ElasticBuffer.get_buffer_size_hint(
         group, num_max_tokens_per_rank=num_max_tokens_per_rank, hidden=hidden, num_topk=num_topk
@@ -500,14 +510,14 @@ def _has_parameter(function: Callable, parameter: str) -> bool:
 
 
 try:
-    from deep_ep import HybridEPBuffer
+    from _relax_hybrid_ep import HybridEPBuffer
 
     HAVE_HYBRIDEP = True
     HAVE_HYBRIDEP_EXPLICIT_DENSE_ROUTING = _has_parameter(
         HybridEPBuffer.dispatch_with_permute, "dense_routing"
     )
     try:
-        import hybrid_ep_cpp
+        from _relax_hybrid_ep import hybrid_ep_cpp
 
         HAVE_HYBRIDEP_INFERRED_DENSE_ROUTING = hasattr(
             hybrid_ep_cpp.HybridEpConfigInstance(), "topk"
@@ -525,8 +535,8 @@ except ImportError:
 
 _hybrid_ep_buffer = None
 
-# HybridEP dispatch/combine kernels use 64-token chunks for their public APIs.
-HYBRIDEP_TOKEN_ALIGNMENT = 64
+# The pinned HybridEP dispatch/combine APIs both default to 128-token chunks.
+HYBRIDEP_TOKEN_ALIGNMENT = 128
 
 
 def init_hybrid_ep_buffer(

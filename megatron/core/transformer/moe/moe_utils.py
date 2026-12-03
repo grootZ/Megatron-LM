@@ -852,7 +852,12 @@ def topk_routing_with_score_function(
             )
         else:
             # Sorting top-k turned off during inference
-            return torch.topk(scores, k=topk, dim=1, sorted=torch.is_grad_enabled())
+            from relax.utils.env import Envs
+            sort_topk = torch.is_grad_enabled()
+            if Envs.RELAX_QWEN38_ROUTER_SORTED_REPLAY:
+                from relax.models.qwen3_8.ops.router_sorted_replay import use_sorted_topk
+                sort_topk = sort_topk or use_sorted_topk(logits, topk, use_pre_softmax, num_groups, group_topk, scaling_factor, score_function, expert_bias, fused, router_replay, dense_output, qb_histogram, qb_bin_bounds, topk_indices)
+            return torch.topk(scores, k=topk, dim=1, sorted=sort_topk)
 
     def compute_topk(scores, topk, num_groups=None, group_topk=None):
         # Default behavior if no replay is active
@@ -863,6 +868,9 @@ def topk_routing_with_score_function(
             return router_replay.get_replay_topk(
                 scores, topk, num_groups, group_topk, _compute_topk
             )
+
+    from relax.utils.training.routing_replay import get_routing_replay_compute_topk
+    compute_topk = get_routing_replay_compute_topk(compute_topk)
 
     # Precision notes:
     # - Logits are converted to fp32 for score functions.
@@ -1495,7 +1503,16 @@ class RouterGatingLinearFunction(torch.autograd.Function):
         inp_shape = inp.shape
         inp = inp.view(-1, inp_shape[-1])
 
-        if te_general_gemm is not None and router_dtype != torch.float64:
+        from relax.utils.env import Envs
+
+        if (
+            te_general_gemm is not None
+            and router_dtype != torch.float64
+            and (
+                router_dtype != torch.float32
+                or Envs.RELAX_QWEN38_ROUTER_SORTED_REPLAY
+            )
+        ):
             # cuBLASLt's non-FP8 bias epilogue expects bias and output to have the same
             # dtype. Router parameters may be BF16 while router logits are FP32, so cast the
             # small bias vector before passing it to TE.
@@ -1534,7 +1551,16 @@ class RouterGatingLinearFunction(torch.autograd.Function):
         inp = inp.view(-1, inp_shape[-1])
         grad_output = grad_output.view(-1, grad_shape[-1])
 
-        if te_general_gemm is not None and ctx.router_dtype != torch.float64:
+        from relax.utils.env import Envs
+
+        if (
+            te_general_gemm is not None
+            and ctx.router_dtype != torch.float64
+            and (
+                ctx.router_dtype != torch.float32
+                or Envs.RELAX_QWEN38_ROUTER_SORTED_REPLAY
+            )
+        ):
             grad_input = te_general_gemm(
                 weight.to(ctx.router_dtype), grad_output, ctx.router_dtype, layout="NN", grad=True
             )

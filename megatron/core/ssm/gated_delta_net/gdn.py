@@ -87,7 +87,10 @@ class GatedDeltaNet(_GDNBase):
         # ``gate_feats`` arrives in ``in_proj_split_names`` order: beta, then alpha.
         beta, alpha = gate_feats
         g = -A_log_local_cp.exp() * F.softplus(alpha.float() + dt_bias_local_cp)  # In fp32
-        beta = beta.float().sigmoid()
+        # Ordinary Qwen3.5/Next retains FP32 gates and non-saturated gradients.
+        if self.config.linear_attention_beta_in_fp32:
+            beta = beta.float()
+        beta = beta.sigmoid()
         return g, {"beta": beta.contiguous()}
 
     @jit_fuser
@@ -100,7 +103,7 @@ class GatedDeltaNet(_GDNBase):
         # Output gate. In the fused pre-GDR path, gate is a strided view of
         # qkvzba's Z channels. Keep it 4-D so this pointwise operation reads Z
         # through its strides instead of reshape() materializing a copy.
-        y = y * self.act_fn(gate.float())
+        y = y * self.gate_act_fn(gate.float())
         y = y.to(x_dtype)
         return y
 
@@ -307,7 +310,11 @@ class GatedDeltaNet(_GDNBase):
         """Core GDN computation (in_proj -> conv1d -> gated_delta_rule -> norm -> out_proj)."""
         # Input projection
         nvtx_range_push(suffix="in_proj")
-        qkvzba, _ = self.in_proj(hidden_states)
+        if getattr(self.config, "_relax_qwen35_optimized", False):
+            from relax.models.qwen3_5.projection_hooks import run_projection
+            qkvzba, _ = run_projection(self.in_proj, hidden_states, self.in_proj)
+        else:
+            qkvzba, _ = self.in_proj(hidden_states)
         nvtx_range_pop(suffix="in_proj")
 
         qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
@@ -368,21 +375,29 @@ class GatedDeltaNet(_GDNBase):
                     "gdn_conv_pad_alignment is incompatible with GDN chunkwise CP. Padding "
                     "chunk-local causal-conv inputs can change later chunk numerics."
                 )
-            query, key, value, gate, beta, g = self.pre_gated_delta_rule(
-                qkvzba,
-                batch,
-                seq_len_post_headwise,
-                cp_size_headwise,
-                cp_group_headwise,
-                cu_seqlens_q,
-                chunkwise_cp_context,
-                packed_seq_params=packed_seq_params,
-            )
+            from relax.models.qwen3_8.legacy_precision import prep_compile
+
+            with torch._dynamo.config.patch(
+                disable=not prep_compile()
+            ):
+                query, key, value, gate, beta, g = self.pre_gated_delta_rule(
+                    qkvzba,
+                    batch,
+                    seq_len_post_headwise,
+                    cp_size_headwise,
+                    cp_group_headwise,
+                    cu_seqlens_q,
+                    chunkwise_cp_context,
+                    packed_seq_params=packed_seq_params,
+                )
             kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
             nvtx_range_pop(suffix="pre_gated_delta_rule")
 
         nvtx_range_push(suffix="gated_delta_rule")
-        core_attn_out, _ = self.gated_delta_rule(
+        rule = self.gated_delta_rule
+        if getattr(self.config, "_relax_qwen35_optimized", False):
+            from relax.models.qwen3_5.gdn_backend import rule
+        core_attn_out, _ = rule(
             **kernel_inputs,
             initial_state=None,
             output_final_state=False,
@@ -424,7 +439,11 @@ class GatedDeltaNet(_GDNBase):
 
         # Output projection
         nvtx_range_push(suffix="out_proj")
-        out, out_bias = self.out_proj(norm_out)
+        if getattr(self.config, "_relax_qwen35_optimized", False):
+            from relax.models.qwen3_5.projection_hooks import run_projection
+            out, out_bias = run_projection(self.out_proj, norm_out, self.out_proj)
+        else:
+            out, out_bias = self.out_proj(norm_out)
         nvtx_range_pop(suffix="out_proj")
 
         if self.recompute_norm_out and self.training:
@@ -470,6 +489,10 @@ class GatedDeltaNet(_GDNBase):
     ):
         """Prepare QKV, gate, beta, and decay tensors before the gated delta rule."""
 
+        if getattr(self.config, "_relax_qwen35_optimized", False):
+            from relax.models.qwen3_5.gdn_preprocessing import pre
+            return pre(self, qkvzba, batch, seq_len, cp_size_headwise,
+                       cp_group_headwise, cu_seqlens_q, chunkwise_cp_context, packed_seq_params)
         qkvzba = qkvzba.transpose(0, 1)
         qkv, gate, beta, alpha = torch.split(
             qkvzba, self._get_feat_dim_split(cp_size_headwise), dim=-1

@@ -930,6 +930,7 @@ class TELinear(te.pytorch.Linear):
             )
 
         for param in self.parameters():
+            setattr(param, "parallel_mode", parallel_mode)
             if is_expert:
                 # Reduce the gradient on the expert_data_parallel group for expert linear layers
                 setattr(param, "allreduce", not self.expert_parallel)
@@ -2343,6 +2344,7 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                             "amax_history_bwd": torch.cat(
                                 [state["amax_history_bwd"].view(-1, 1) for state in state_list],
                                 dim=1,
+
                             ).view(self.fp8_meta["recipe"].amax_history_len, -1),
                         }
                     )

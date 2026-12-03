@@ -674,6 +674,20 @@ class CheckpointFunction(torch.autograd.Function):
         distribute_saved_activations: bool,
         *args: Unpack[_Ts],
     ) -> _R:
+        from relax.utils.env import Envs
+        if Envs.RELAX_QWEN38_QSA_RECOMPUTE_REPLAY:
+            from relax.models.qwen3_8.qsa_cp import _checkpoint_forward
+
+            return _checkpoint_forward(ctx, run_function, distribute_saved_activations, *args)
+        return CheckpointFunction._relax_native_forward(ctx, run_function, distribute_saved_activations, *args)
+
+    @staticmethod
+    def _relax_native_forward(
+        ctx: Any,
+        run_function: Callable[[Unpack[_Ts]], _R],
+        distribute_saved_activations: bool,
+        *args: Unpack[_Ts],
+    ) -> _R:
         """Forward pass."""
         _set_checkpointing()
 
@@ -695,7 +709,30 @@ class CheckpointFunction(torch.autograd.Function):
             )
 
         # Store everything.
-        ctx.save_for_backward(*args)
+        #
+        # save_for_backward accepts tensors only, but not every checkpointed
+        # argument is one: gemma-4 uses dual RoPE, so TransformerBlock passes
+        # rotary_pos_emb as a TUPLE of two tensors, and this raised
+        #   TypeError: save_for_backward can only save variables,
+        #              but argument 4 is of type tuple
+        # Split the non-tensor arguments out here and rebuild the original
+        # ordering in backward().
+        #
+        # Deliberately NOT calling _save_args_to_ctx() defined below, even
+        # though it solves the same problem for CheckpointWithoutOutputFunction:
+        # that helper detaches at save time, whereas this Function detaches in
+        # backward via detach_variable(). Splitting inline keeps the all-tensor
+        # path byte-identical to upstream, so no other model changes behaviour.
+        tensor_args = []
+        non_tensor_entries = []
+        for index, arg in enumerate(args):
+            if isinstance(arg, torch.Tensor):
+                tensor_args.append(arg)
+            else:
+                non_tensor_entries.append((index, arg))
+        ctx.save_for_backward(*tensor_args)
+        ctx.non_tensor_entries = tuple(non_tensor_entries)
+        ctx.total_args_count = len(args)
 
         _unset_checkpointing()
         return outputs
@@ -713,7 +750,17 @@ class CheckpointFunction(torch.autograd.Function):
             )
         _set_checkpointing()
 
-        inputs = ctx.saved_tensors
+        # Rebuild the forward arguments in their original order, re-inserting the
+        # non-tensor ones that forward() kept out of save_for_backward. When every
+        # argument was a tensor this is exactly ctx.saved_tensors.
+        # detach_variable() (torch.utils.checkpoint) passes non-tensors through
+        # untouched, so the recompute below needs no further changes.
+        _saved = iter(ctx.saved_tensors)
+        _non_tensors = dict(ctx.non_tensor_entries)
+        inputs = tuple(
+            _non_tensors[i] if i in _non_tensors else next(_saved)
+            for i in range(ctx.total_args_count)
+        )
         if ctx.distribute_saved_activations:
             safely_set_viewless_tensor_data(
                 inputs[0], gather_split_1d_tensor(inputs[0].data).view(ctx.input_0_shape)
@@ -736,7 +783,11 @@ class CheckpointFunction(torch.autograd.Function):
             *filter(lambda x: torch.is_tensor(x[0]) and x[0].requires_grad, zip(outputs, args))
         )
         torch.autograd.backward(outputs, args)
-        grads = tuple(inp.grad if isinstance(inp, torch.Tensor) else inp for inp in detached_inputs)
+        # One entry per forward argument. autograd requires None -- not the object
+        # itself -- for arguments that are not tensors; returning `inp` here would
+        # raise "expected Variable or None". Unreachable before this commit,
+        # because a non-tensor argument died in save_for_backward first.
+        grads = tuple(inp.grad if isinstance(inp, torch.Tensor) else None for inp in detached_inputs)
 
         _unset_checkpointing()
         return (None, None) + grads

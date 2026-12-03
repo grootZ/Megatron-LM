@@ -43,7 +43,7 @@ from megatron.core.transformer.module import (
 )
 from megatron.core.transformer.multi_latent_attention import FusedMLASelfAttention
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
-from megatron.core.transformer.transformer_layer import TransformerLayer
+from megatron.core.transformer.transformer_layer import HyperConnectionTransformerLayer, TransformerLayer
 from megatron.core.transformer.utils import (
     ensure_metadata_has_dp_cp_group,
     make_sharded_tensors_for_checkpoint,
@@ -950,7 +950,8 @@ class HybridStack(MegatronModule):
                     raise ValueError("unexpected layer_type")
             if self.is_mtp_layer and self.mtp_layer_number is not None:
                 self._set_mtp_layer_number_for_moe_metrics(layer, self.mtp_layer_number)
-            if self.config.enable_hyper_connections:
+            owns_mhc = self.is_mtp_layer and isinstance(layer, HyperConnectionTransformerLayer)
+            if self.config.enable_hyper_connections and not owns_mhc:
                 layer = HyperConnectionHybridLayer(config=self.config, layer=layer)
             self.layers.append(layer)
 
@@ -1199,7 +1200,12 @@ class HybridStack(MegatronModule):
 
         with outer_fp8_context:
             if self.config.recompute_granularity == 'full' and self.training:
-                hidden_states = checkpointed_forward(
+                checkpoint_impl = checkpointed_forward
+                if any(getattr(layer, "_relax_qsa_attention_retained", False) for layer in self.layers):
+                    from relax.models.qwen3_8.qsa_split_recompute import qsa_split_checkpointed_forward
+
+                    checkpoint_impl = qsa_split_checkpointed_forward
+                hidden_states = checkpoint_impl(
                     self,
                     hidden_states=hidden_states,
                     attention_mask=attention_mask,

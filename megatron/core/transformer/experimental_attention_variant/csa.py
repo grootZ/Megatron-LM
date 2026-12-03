@@ -2980,7 +2980,8 @@ class CompressedSparseAttention(MegatronModule):
                         self.config,
                     )
                 q_indexer_cp = rotate_activation(q_indexer_cp)
-                weights_indexer_cp, _ = indexer.linear_weights_proj(indexer_x)
+                with get_fp8_disabled_context(indexer.config):
+                    weights_indexer_cp, _ = indexer.linear_weights_proj(indexer_x)
                 weights_indexer_cp = weights_indexer_cp.squeeze(1) * (indexer.index_n_heads**-0.5)
                 nvtx_range_pop("dsv4_cp_indexer_q_weights")
 
@@ -3054,6 +3055,14 @@ class CompressedSparseAttention(MegatronModule):
                         logical_indexer_layout=indexer_layout,
                     )
                 )
+                if getattr(self.config, "relax_use_indexer_replay", False):
+                    from relax.utils.training.indexer_replay import maybe_replay_indexer_topk
+                    compressed_topk = maybe_replay_indexer_topk(
+                        layer_number=self.layer_number,
+                        computed_topk=compressed_topk,
+                    )
+                    # Cached scores refer to the original selection; recompute for replayed ids.
+                    compact_indexer_predict = None
                 nvtx_range_pop("dsv4_cp_indexer_topk")
 
                 nvtx_range_push("dsv4_cp_attention_kv_all_gather_wait")

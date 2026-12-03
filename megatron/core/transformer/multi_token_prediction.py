@@ -64,6 +64,7 @@ _MTP_SEQUENCE_FIELD_FILL_VALUES = {
     "labels": 0,
     "loss_mask": 0,
     "padding_mask": True,
+    "mtp_input_mask": False,
 }
 
 
@@ -103,6 +104,7 @@ class ContiguousPackedCPRollHalos(MTPSequenceRollHalos):
     labels: Optional[Tensor] = None
     loss_mask: Optional[Tensor] = None
     padding_mask: Optional[Tensor] = None
+    mtp_input_mask: Optional[Tensor] = None
 
     def __post_init__(self):
         present_halos = [
@@ -113,6 +115,7 @@ class ContiguousPackedCPRollHalos(MTPSequenceRollHalos):
                 self.labels,
                 self.loss_mask,
                 self.padding_mask,
+                self.mtp_input_mask,
             )
             if halo is not None
         ]
@@ -131,6 +134,7 @@ class ContiguousPackedCPRollHalos(MTPSequenceRollHalos):
             self.labels,
             self.loss_mask,
             self.padding_mask,
+            self.mtp_input_mask,
         ):
             if halo is not None:
                 return halo.size(-1)
@@ -144,6 +148,7 @@ class ContiguousPackedCPRollHalos(MTPSequenceRollHalos):
             "labels",
             "loss_mask",
             "padding_mask",
+            "mtp_input_mask",
         }:
             raise ValueError(f"Unsupported MTP sequence halo field: {sequence_field}.")
         return getattr(self, sequence_field)
@@ -168,6 +173,7 @@ class MTPSequenceRollContext:
         labels: Tensor | None = None,
         loss_mask: Tensor | None = None,
         padding_mask: Tensor | None = None,
+        mtp_input_mask: Tensor | None = None,
     ) -> MTPSequenceRollContext:
         """Return a context with successor rows prepared for repeated MTP rolls.
 
@@ -266,6 +272,7 @@ class ContiguousPackedCPRollContext(MTPSequenceRollContext):
         labels: Tensor | None = None,
         loss_mask: Tensor | None = None,
         padding_mask: Tensor | None = None,
+        mtp_input_mask: Tensor | None = None,
     ) -> MTPSequenceRollContext:
         """Prefetch contiguous-CP successor rows in one grouped P2P operation.
 
@@ -301,6 +308,7 @@ class ContiguousPackedCPRollContext(MTPSequenceRollContext):
             "labels": labels,
             "loss_mask": loss_mask,
             "padding_mask": padding_mask,
+            "mtp_input_mask": mtp_input_mask,
         }
         sequence_fields = []
         present_tensors: List[Tensor] = []
@@ -955,6 +963,7 @@ def _prefetch_contiguous_packed_cp_roll_halos(
         labels=halo_by_field.get("labels"),
         loss_mask=halo_by_field.get("loss_mask"),
         padding_mask=halo_by_field.get("padding_mask"),
+        mtp_input_mask=halo_by_field.get("mtp_input_mask"),
     )
 
 
@@ -1693,23 +1702,23 @@ class MTPLossAutoScaler(torch.autograd.Function):
         MTPLossAutoScaler.main_loss_backward_scale = scale
 
 
-def process_mtp_loss(
-    hidden_states: Tensor,
-    labels: Optional[Tensor],
-    loss_mask: Optional[Tensor],
-    output_layer: Callable,
-    output_weight: Optional[Tensor],
-    runtime_gather_output: Optional[bool],
-    is_training: bool,
-    compute_language_model_loss: Callable,
-    config: TransformerConfig,
-    cp_group: Optional[torch.distributed.ProcessGroup] = None,
-    tp_group: Optional[torch.distributed.ProcessGroup] = None,
-    packed_seq_params: Optional[PackedSeqParams] = None,
-    scale_logits_fn: Optional[Callable[[Tensor], Tensor]] = None,
-    input_ids: Optional[Tensor] = None,
-    sequence_roll_context: Optional[MTPSequenceRollContext] = None,
-) -> Tensor:
+def get_mtp_normalization_counts(num_tokens, original_num_tokens, cp_group=None):
+    """Use complete-sequence counts, including CP ranks with no local targets.
+
+    Default DDP averages over CP, so auxiliary microbatch means need a CP
+    multiplier. Per-token training instead normalizes gradients once at the
+    end of the step and needs the global pre-roll/post-roll count ratio.
+    """
+    cp_size = cp_group.size() if cp_group is not None else 1
+    if cp_size == 1:
+        return num_tokens, original_num_tokens, cp_size
+    original = torch.zeros_like(num_tokens) if original_num_tokens is None else original_num_tokens
+    counts = torch.stack((num_tokens, original))
+    torch.distributed.all_reduce(counts, group=cp_group)
+    return counts[0], counts[1], cp_size
+
+
+def process_mtp_loss(hidden_states: Tensor, labels: Optional[Tensor], loss_mask: Optional[Tensor], output_layer: Callable, output_weight: Optional[Tensor], runtime_gather_output: Optional[bool], is_training: bool, compute_language_model_loss: Callable, config: TransformerConfig, cp_group: Optional[torch.distributed.ProcessGroup]=None, tp_group: Optional[torch.distributed.ProcessGroup]=None, packed_seq_params: Optional[PackedSeqParams]=None, scale_logits_fn: Optional[Callable[[Tensor], Tensor]]=None, input_ids: Optional[Tensor]=None, sequence_roll_context: Optional[MTPSequenceRollContext]=None, mtp_input_mask: Optional[Tensor]=None) -> Tensor:
     """Process Multi-Token Prediction (MTP) loss computation.
 
     This is a standalone function that handles MTP loss computation. It's used on the
@@ -1740,125 +1749,70 @@ def process_mtp_loss(
     Returns:
         Tensor: Updated hidden states after MTP loss processing (first chunk only).
     """
+    from relax.models.common.chunked_mtp_loss import _chunked_mtp_enabled, process_mtp_loss as chunked_mtp_loss
+    if _chunked_mtp_enabled() and not (config.cross_entropy_loss_fusion and config.cross_entropy_fusion_impl == "linear"):
+        return chunked_mtp_loss(hidden_states, labels, loss_mask, output_layer, output_weight, runtime_gather_output, is_training, compute_language_model_loss, config, cp_group=cp_group, tp_group=tp_group, packed_seq_params=packed_seq_params, scale_logits_fn=scale_logits_fn, input_ids=input_ids, sequence_roll_context=sequence_roll_context, mtp_input_mask=mtp_input_mask)
+    if getattr(config, '_relax_qwen35_optimized', False):
+        from relax.models.qwen3_5.mtp_loss import selected_mtp_head as _relax_selected_mtp_head
     hidden_states_list = torch.chunk(hidden_states, 1 + config.mtp_num_layers, dim=0)
     hidden_states = hidden_states_list[0]
-
-    # When labels are not provided (e.g. RL training), derive them from input_ids by
-    # rolling left so that label[i] = input_id[i + 1], matching the SFT label format.
     derived_labels_from_input_ids = labels is None
     if derived_labels_from_input_ids:
         if input_ids is None:
             return hidden_states
         if loss_mask is None:
             loss_mask = torch.ones_like(input_ids)
-        labels, loss_mask = roll_tensor(
-            [input_ids, loss_mask],
-            shifts=-1,
-            dims=-1,
-            cp_group=cp_group,
-            packed_seq_params=packed_seq_params,
-            roll_context=sequence_roll_context,
-            sequence_fields=["input_ids", "loss_mask"],
-            roll_depth=0,
-        )
+        labels, loss_mask = roll_tensor([input_ids, loss_mask], shifts=-1, dims=-1, cp_group=cp_group, packed_seq_params=packed_seq_params, roll_context=sequence_roll_context, sequence_fields=['input_ids', 'loss_mask'], roll_depth=0)
     elif loss_mask is None:
         loss_mask = torch.ones_like(labels)
-
     assert labels is not None
     assert loss_mask is not None
-
-    if config.mtp_detach_heads:
+    if getattr(config, 'mtp_detach_lm_head', True):
         if output_weight is not None:
             output_weight = output_weight.detach()
         else:
             output_weight = output_layer.weight.detach()
-
     mtp_labels = labels
-
-    # Store the original number of tokens before rolling for proper normalization
-    # when calculate_per_token_loss is enabled. This ensures MTP gradients are
-    # correctly scaled relative to the main loss gradients in finalize_model_grads.
     original_num_tokens = loss_mask.sum() if config.calculate_per_token_loss else None
-
-    fuse_linear_cross_entropy = (
-        config.cross_entropy_loss_fusion and config.cross_entropy_fusion_impl == "linear"
-    )
+    fuse_linear_cross_entropy = config.cross_entropy_loss_fusion and config.cross_entropy_fusion_impl == 'linear'
+    cumulative_mtp_input_mask = None
+    if mtp_input_mask is not None and (mtp_input_mask.dtype != torch.bool or mtp_input_mask.shape != loss_mask.shape):
+        raise ValueError('MTP input mask must be boolean and match the CP-local loss mask')
     for mtp_layer_number in range(config.mtp_num_layers):
-        mtp_labels, loss_mask = roll_tensor(
-            [mtp_labels, loss_mask],
-            shifts=-1,
-            dims=-1,
-            cp_group=cp_group,
-            packed_seq_params=packed_seq_params,
-            roll_context=sequence_roll_context,
-            sequence_fields=[
-                "input_ids" if derived_labels_from_input_ids else "labels",
-                "loss_mask",
-            ],
-            roll_depth=mtp_layer_number + int(derived_labels_from_input_ids),
-        )
-        num_tokens = loss_mask.sum()
+        mtp_labels, loss_mask = roll_tensor([mtp_labels, loss_mask], shifts=-1, dims=-1, cp_group=cp_group, packed_seq_params=packed_seq_params, roll_context=sequence_roll_context, sequence_fields=['input_ids' if derived_labels_from_input_ids else 'labels', 'loss_mask'], roll_depth=mtp_layer_number + int(derived_labels_from_input_ids))
+        layer_loss_mask = loss_mask
+        if mtp_input_mask is not None:
+            [mtp_input_mask] = roll_tensor([mtp_input_mask], cp_group=cp_group, packed_seq_params=packed_seq_params, fill_values=[False], roll_context=sequence_roll_context, sequence_fields=['mtp_input_mask'], roll_depth=mtp_layer_number)
+            cumulative_mtp_input_mask = mtp_input_mask if cumulative_mtp_input_mask is None else cumulative_mtp_input_mask & mtp_input_mask
+            layer_loss_mask = loss_mask * cumulative_mtp_input_mask
+        num_tokens = layer_loss_mask.sum()
         if fuse_linear_cross_entropy:
-            mtp_loss = output_layer(
-                hidden_states_list[mtp_layer_number + 1],
-                weight=output_weight,
-                runtime_gather_output=runtime_gather_output,
-                output_cross_entropy_loss=True,
-                labels=mtp_labels,
-            )
-            # Fused linear cross entropy does not materialize logits, so MTP
-            # acceptance counts cannot be computed for this layer.
+            mtp_loss = _relax_selected_mtp_head(output_layer, layer_loss_mask, hidden_states_list[mtp_layer_number + 1], weight=output_weight, runtime_gather_output=runtime_gather_output, output_cross_entropy_loss=True, labels=mtp_labels) if getattr(config, '_relax_qwen35_optimized', False) else output_layer(hidden_states_list[mtp_layer_number + 1], weight=output_weight, runtime_gather_output=runtime_gather_output, output_cross_entropy_loss=True, labels=mtp_labels)
             mtp_logits = None
         else:
-            mtp_logits, _ = output_layer(
-                hidden_states_list[mtp_layer_number + 1],
-                weight=output_weight,
-                runtime_gather_output=runtime_gather_output,
-            )
+            mtp_logits, _ = output_layer(hidden_states_list[mtp_layer_number + 1], weight=output_weight, runtime_gather_output=runtime_gather_output)
             if scale_logits_fn is not None:
                 mtp_logits = scale_logits_fn(mtp_logits)
             mtp_loss = compute_language_model_loss(mtp_labels, mtp_logits)
-        mtp_loss = loss_mask * mtp_loss
-
+        mtp_loss = layer_loss_mask * mtp_loss
+        mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
+        global_num_tokens, global_original_num_tokens, cp_size = get_mtp_normalization_counts(num_tokens, original_num_tokens, cp_group)
         if is_training:
             correct = None
             total = None
             if mtp_logits is not None and MTPLossLoggingHelper.should_collect_acceptance():
-                correct, total = _compute_mtp_acceptance_counts(
-                    mtp_logits, mtp_labels, loss_mask, output_layer, runtime_gather_output, tp_group
-                )
-
-            MTPLossLoggingHelper.save_loss_to_tracker(
-                torch.sum(mtp_loss),
-                num_tokens,
-                mtp_layer_number,
-                config.mtp_num_layers,
-                correct=correct,
-                total=total,
-                avg_group=parallel_state.get_data_parallel_group(with_context_parallel=True),
-                calculate_per_token_loss=config.calculate_per_token_loss,
-            )
-        mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
+                correct, total = _compute_mtp_acceptance_counts(mtp_logits, mtp_labels, layer_loss_mask, output_layer, runtime_gather_output, tp_group)
+            MTPLossLoggingHelper.save_loss_to_tracker(mtp_loss_scale * torch.sum(mtp_loss) * (1 if config.calculate_per_token_loss else cp_size), num_tokens if config.calculate_per_token_loss else global_num_tokens, mtp_layer_number, config.mtp_num_layers, correct=correct, total=total, avg_group=parallel_state.get_data_parallel_group(with_context_parallel=True), calculate_per_token_loss=config.calculate_per_token_loss)
         if config.calculate_per_token_loss:
-            # When calculate_per_token_loss is enabled, finalize_model_grads will
-            # divide all gradients by total_num_tokens (from main loss).
-            # However, MTP has fewer valid tokens due to rolling. To ensure correct
-            # per-token gradient weighting, we normalize by the rolled token count
-            # and re-scale by the original token count.
-            # Avoid division by zero
             assert original_num_tokens is not None
-            num_tokens_safe = torch.clamp(num_tokens, min=1)
-            mtp_loss_normalized = (
-                mtp_loss_scale * mtp_loss * (original_num_tokens / num_tokens_safe)
-            )
+            num_tokens_safe = torch.clamp(global_num_tokens, min=1)
+            mtp_loss_normalized = mtp_loss_scale * mtp_loss * (global_original_num_tokens / num_tokens_safe)
             hidden_states = MTPLossAutoScaler.apply(hidden_states, mtp_loss_normalized)
         else:
-            safe_num_tokens = num_tokens.clamp(min=1)
-            hidden_states = MTPLossAutoScaler.apply(
-                hidden_states, mtp_loss_scale * mtp_loss / safe_num_tokens
-            )
-
+            safe_num_tokens = global_num_tokens.clamp(min=1)
+            hidden_states = MTPLossAutoScaler.apply(hidden_states, mtp_loss_scale * mtp_loss * cp_size / safe_num_tokens)
     return hidden_states
+
 
 
 class MultiTokenPredictionLayer(MegatronModule):
@@ -2062,7 +2016,7 @@ class MultiTokenPredictionLayer(MegatronModule):
             eps=self.config.layernorm_epsilon,
         )
 
-        if self.mhc_enabled:
+        if self.mhc_enabled and not getattr(self.final_layernorm, "contracts_mhc_streams", False):
             hc_mult = self.config.num_residual_streams
             hc_dim = self.config.hidden_size * hc_mult
             self.hc_head_fn = mark_keep_in_fp32(nn.Parameter(torch.randn(hc_mult, hc_dim)))
@@ -2086,6 +2040,7 @@ class MultiTokenPredictionLayer(MegatronModule):
         padding_mask: Optional[torch.Tensor] = None,
         sequence_roll_context: Optional[MTPSequenceRollContext] = None,
         roll_depth: int = 0,
+        mtp_input_mask: Optional[Tensor] = None,
     ):
         """Roll MTP inputs once and compute the next-depth token embeddings.
 
@@ -2116,6 +2071,15 @@ class MultiTokenPredictionLayer(MegatronModule):
             fill_values.append(True)
             sequence_fields.append("padding_mask")
 
+        if mtp_input_mask is not None:
+            if mtp_input_mask.dtype != torch.bool:
+                raise ValueError("MTP conditioning mask must be boolean")
+            if mtp_input_mask.shape != input_ids.shape or mtp_input_mask.device != input_ids.device:
+                raise ValueError("MTP conditioning mask must match input_ids shape and device")
+            tensors_to_roll.append(mtp_input_mask)
+            fill_values.append(False)
+            sequence_fields.append("mtp_input_mask")
+
         rolled_tensors = roll_tensor(
             tensors_to_roll,
             shifts=-1,
@@ -2134,21 +2098,37 @@ class MultiTokenPredictionLayer(MegatronModule):
             next_rolled_tensor += 1
         if padding_mask is not None:
             padding_mask = rolled_tensors[next_rolled_tensor]
+            next_rolled_tensor += 1
+        if mtp_input_mask is not None:
+            mtp_input_mask = rolled_tensors[next_rolled_tensor]
 
         decoder_input = embedding(input_ids=input_ids, position_ids=position_ids)
 
-        if self.config.mtp_detach_heads:
+        if mtp_input_mask is not None:
+            valid = mtp_input_mask.transpose(0, 1).unsqueeze(-1)
+            if valid.shape[0] != decoder_input.shape[0]:
+                tp_size = self.tp_group.size() if self.tp_group is not None else 1
+                if not self.config.sequence_parallel or tp_size <= 1 or valid.shape[0] != decoder_input.shape[0] * tp_size:
+                    raise ValueError("MTP conditioning mask does not match the embedding sequence layout")
+                valid = tensor_parallel.scatter_to_sequence_parallel_region(valid, group=self.tp_group)
+            if valid.shape[:2] != decoder_input.shape[:2]:
+                raise ValueError("MTP conditioning mask does not match the embedding batch/sequence layout")
+            decoder_input = torch.where(valid, decoder_input, decoder_input.detach())
+
+        if getattr(self.config, "mtp_detach_embedding", True):
             decoder_input = decoder_input.detach()
 
         hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
         # make_viewless_tensor no-ops when hidden_states is not a view (_base is None),
-        # which happens after detach() with mtp_detach_heads. Activation
+        # which happens after detach() with mtp_detach_embedding. Activation
         # checkpointing requires at least one differentiable tensor input, so keep
         # MTP parameter gradients enabled explicitly.
         if not hidden_states.requires_grad:
             hidden_states.requires_grad_(True)
 
-        return input_ids, position_ids, padding_mask, decoder_input, hidden_states
+        result = (input_ids, position_ids, padding_mask, decoder_input, hidden_states)
+        return result if mtp_input_mask is None else (*result, mtp_input_mask)
+
 
     def _concat_embeddings(self, hidden_states: torch.Tensor, decoder_input: torch.Tensor):
         """
@@ -2296,7 +2276,7 @@ class MultiTokenPredictionLayer(MegatronModule):
         Postprocesses the output of the transformer layers.
         """
 
-        if self.mhc_enabled:
+        if self.mhc_enabled and not getattr(self.final_layernorm, 'contracts_mhc_streams', False):
             hidden_states = learned_output_contract(
                 hidden_states,
                 self.hc_head_fn,
@@ -2549,6 +2529,7 @@ class MultiTokenPredictionLayer(MegatronModule):
         roll_depth: int = 0,
         sequence_len_offset: Optional[Tensor] = None,
         embedding=None,
+        mtp_input_mask: Optional[Tensor] = None,
     ):
         """
         Execute the forward pass through the Multi-Token Prediction (MTP) layer.
@@ -2579,7 +2560,7 @@ class MultiTokenPredictionLayer(MegatronModule):
         assert context is None, "multi token prediction + cross attention is not yet supported."
         _orig_cp_group = self.cp_group
         self.cp_group = resolve_cp_group(self.cp_group, packed_seq_params)
-        input_ids, position_ids, padding_mask, decoder_input, hidden_states = self._get_embeddings(
+        embedding_result = self._get_embeddings(
             input_ids=input_ids,
             position_ids=position_ids,
             padding_mask=padding_mask,
@@ -2588,7 +2569,11 @@ class MultiTokenPredictionLayer(MegatronModule):
             packed_seq_params=packed_seq_params,
             sequence_roll_context=sequence_roll_context,
             roll_depth=roll_depth,
+            **({"mtp_input_mask": mtp_input_mask} if mtp_input_mask is not None else {}),
         )
+        input_ids, position_ids, padding_mask, decoder_input, hidden_states = embedding_result[:5]
+        if mtp_input_mask is not None:
+            mtp_input_mask = embedding_result[5]
 
         # Legacy GPT MTP owns one outer checkpoint around its projection and Transformer
         # layer. Hybrid MTP instead delegates full recompute to the nested HybridStack so
@@ -2634,7 +2619,9 @@ class MultiTokenPredictionLayer(MegatronModule):
             )
 
         self.cp_group = _orig_cp_group
-        return hidden_states, input_ids, position_ids, padding_mask
+        result = (hidden_states, input_ids, position_ids, padding_mask)
+        return result if mtp_input_mask is None else (*result, mtp_input_mask)
+
 
     def sharded_state_dict(
         self, prefix: str = '', sharded_offsets: tuple = (), metadata: Optional[dict] = None
@@ -2913,6 +2900,7 @@ class MultiTokenPredictionBlock(MegatronModule):
         extra_block_kwargs: Optional[dict] = None,
         embedding=None,
         mhc_multistream: Optional[Tensor] = None,
+        mtp_input_mask: Optional[Tensor] = None,
     ) -> Tensor:
         """
         Perform the forward pass through all of the MTP modules.
@@ -2944,12 +2932,15 @@ class MultiTokenPredictionBlock(MegatronModule):
         else:
             hidden_states = hidden_states_list[offset]
 
-        if self.config.mtp_detach_heads:
-            hidden_states = hidden_states.detach()
+        if offset == 0 and getattr(self.config, "mtp_detach_backbone", True):
+            # offset > 0 means hidden_states came from a previous MTP stage under VPP,
+            # not from the main backbone -- detaching there would sever gradient flow
+            # between MTP layers.
+            hidden_states = hidden_states.detach().requires_grad_(True)
 
         for iteration in range(self.config.mtp_num_layers):
             layer_idx = 0 if self.mtp_use_repeated_layer else iteration
-            hidden_states, input_ids, position_ids, padding_mask = self.layers[layer_idx](
+            layer_result = self.layers[layer_idx](
                 input_ids=input_ids,
                 position_ids=position_ids,
                 hidden_states=hidden_states,
@@ -2964,8 +2955,13 @@ class MultiTokenPredictionBlock(MegatronModule):
                 roll_depth=iteration,
                 sequence_len_offset=sequence_len_offset,
                 embedding=embedding,
+                **({"mtp_input_mask": mtp_input_mask} if mtp_input_mask is not None else {}),
                 **(extra_block_kwargs or {}),
             )
+
+            hidden_states, input_ids, position_ids, padding_mask = layer_result[:4]
+            if mtp_input_mask is not None:
+                mtp_input_mask = layer_result[4]
 
             if mhc_multistream is not None:
                 mhc_chunks.append(hidden_states)
@@ -2978,6 +2974,7 @@ class MultiTokenPredictionBlock(MegatronModule):
         # concat the hidden states of all mtp layers
         hidden_states = torch.cat(hidden_states_list, dim=0)
         return hidden_states
+
 
     def sharded_state_dict(
         self, prefix: str = '', sharded_offsets: tuple = (), metadata: Optional[dict] = None

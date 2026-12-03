@@ -136,6 +136,8 @@ def _is_separate_grad_norm_group(grad_norm_group: Optional[str]) -> bool:
 
 def copy_optimizer_param_metadata(destination: torch.Tensor, source: torch.Tensor) -> None:
     """Copy optimizer-relevant metadata when creating param views/copies."""
+    if hasattr(source, 'allreduce'):
+        destination.allreduce = source.allreduce
     if hasattr(source, 'shared'):
         destination.shared = source.shared
     if hasattr(source, GRAD_NORM_GROUP_ATTR):
@@ -2030,6 +2032,11 @@ class ChainedOptimizer(MegatronOptimizer):
             return False, None, None
 
         grad_norm = self.get_grad_norm()
+        _relax_threshold_norm = grad_norm
+        if getattr(self, "_relax_qwen35_optimized", False):
+            from relax.models.qwen3_5.grad_norm import finite_norm
+
+            _relax_threshold_norm = finite_norm(grad_norm)
         should_skip_update = False
 
         should_clip = any(
@@ -2090,7 +2097,7 @@ class ChainedOptimizer(MegatronOptimizer):
             if (
                 main_params
                 and math.isfinite(grad_norm_skip_threshold)
-                and grad_norm > grad_norm_skip_threshold
+                and _relax_threshold_norm > grad_norm_skip_threshold
             ):
                 log_single_rank(
                     logger, logging.INFO, "skipping grad norm because it's too large %s", grad_norm

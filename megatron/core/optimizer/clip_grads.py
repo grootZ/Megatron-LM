@@ -113,12 +113,17 @@ def get_grad_norm_fp32(
             # Use apex's multi-tensor applier for efficiency reasons.
             # Multi-tensor applier takes a function and a list of list
             # and performs the operation on that list all in one kernel.
-            grad_norm, _ = multi_tensor_applier(
-                l2_norm_impl, dummy_overflow_buf, [grads_for_norm], False  # no per-parameter norm
-            )
-            # Since we will be summing across data parallel groups,
-            # we need the pow(norm-type).
-            total_norm = grad_norm**norm_type
+            # Fused kernels dispatch on the first tensor's dtype. Precision-aware
+            # optimizers can expose both BF16 and FP32 gradients, so split the calls.
+            grads_by_dtype = {}
+            for grad in grads_for_norm:
+                grads_by_dtype.setdefault(grad.dtype, []).append(grad)
+            for dtype_grads in grads_by_dtype.values():
+                grad_norm, _ = multi_tensor_applier(
+                    l2_norm_impl, dummy_overflow_buf, [dtype_grads], False
+                )
+                # Sum squared norms before the single distributed reduction.
+                total_norm += grad_norm**norm_type
         else:
             for grad in grads_for_norm:
                 grad_norm = torch.norm(grad, norm_type)
@@ -175,6 +180,11 @@ def clip_grad_by_total_norm_fp32(
                 params.append(param)
                 grads.append(to_local_if_dtensor(param.grad).detach())
 
+    # Fused scaling kernels also require each tensor list to have one dtype.
+    grads_by_dtype = {}
+    for grad in grads:
+        grads_by_dtype.setdefault(grad.dtype, []).append(grad)
+
     # Scale.
     clip_coeff = max_norm / (total_norm + 1.0e-6)
     dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device='cuda')
@@ -183,13 +193,18 @@ def clip_grad_by_total_norm_fp32(
         assert (
             multi_tensor_scale_tensor_impl is not None
         ), "clip_coeff is tensor type. But multi_tensor_scale_tensor not available."
-        multi_tensor_applier(
-            multi_tensor_scale_tensor_impl, dummy_overflow_buf, [grads, grads], clip_coeff
-        )
+        for dtype_grads in grads_by_dtype.values():
+            multi_tensor_applier(
+                multi_tensor_scale_tensor_impl,
+                dummy_overflow_buf,
+                [dtype_grads, dtype_grads],
+                clip_coeff,
+            )
     elif clip_coeff < 1.0:
-        multi_tensor_applier(
-            multi_tensor_scale_impl, dummy_overflow_buf, [grads, grads], clip_coeff
-        )
+        for dtype_grads in grads_by_dtype.values():
+            multi_tensor_applier(
+                multi_tensor_scale_impl, dummy_overflow_buf, [dtype_grads, dtype_grads], clip_coeff
+            )
 
 
 def count_zeros_fp32(

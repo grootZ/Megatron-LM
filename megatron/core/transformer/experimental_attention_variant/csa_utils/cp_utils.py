@@ -255,7 +255,6 @@ def prepare_cp_compressor_input(
     )
 
 
-@torch.compile
 def build_cp_indexer_layout(
     cu_seqlens_q: torch.Tensor,
     cu_seqlens_compressed: torch.Tensor,

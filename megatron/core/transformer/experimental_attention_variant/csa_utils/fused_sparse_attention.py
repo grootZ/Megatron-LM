@@ -3016,7 +3016,9 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
         bwd_loss_coeff = loss_coeff * total_q / loss_divisor
         unit_grad_loss = torch.ones((), device=query.device, dtype=torch.float32)
 
-        if sparse_loss:
+        if loss_coeff <= 0:
+            indexer_loss = torch.zeros((), device=query.device, dtype=torch.float32)
+        elif sparse_loss:
             indexer_topk_idxs_for_loss = indexer_topk_idxs
             if q_padding_mask is not None:
                 indexer_topk_idxs_for_loss = indexer_topk_idxs.masked_fill(

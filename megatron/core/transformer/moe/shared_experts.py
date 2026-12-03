@@ -125,6 +125,9 @@ class SharedExpertMLP(MLP):
         assert config.add_bias_linear == False, "bias is not supported in the shared experts, "
         "please set '--disable-bias-linear' instead."
 
+        if not config.activation_func_clamp_shared_expert:
+            config.activation_func_clamp_value = None
+
         config.ffn_hidden_size = config.moe_shared_expert_intermediate_size
         # TODO(Hepteract): pass pg_collection to MLP after refactoring MLP
         super().__init__(config=config, submodules=submodules, tp_group=pg_collection.tp, name=name)
@@ -231,8 +234,14 @@ class SharedExpertMLP(MLP):
             sharded_state_dict.update(sub_sd)
         return sharded_state_dict
 
+    shared_gate_param_readiness_version = 1
+
     def wait_current_stream(self):
         """Wait for the current stream to complete."""
+        from relax.utils.env import Envs
+        if self.use_shared_expert_gate and Envs.RELAX_SFT_RESIDENT_PARAM_OVERLAP:
+            from megatron.core.utils import ensure_params_ready
+            ensure_params_ready([self.gate_weight])
         self.stream.wait_stream(torch.cuda.current_stream())
 
     @overlap_state_check(SharedExpertState.IDLE, SharedExpertState.PRE_FORWARD_COMM_DONE)
@@ -379,7 +388,11 @@ class SharedExpertMLP(MLP):
         with torch.cuda.stream(self.stream):
             if self.use_shared_expert_gate:
                 assert self.gate_score is not None
-                output = self.cached_output * self.gate_score
+                if getattr(self.config, "_relax_qwen35_optimized", False):
+                    from relax.models.qwen3_5.shared_expert import apply
+                    output = apply(self.cached_output, self.gate_score)
+                else:
+                    output = self.cached_output * self.gate_score
                 self.gate_score = None
             else:
                 output = self.cached_output

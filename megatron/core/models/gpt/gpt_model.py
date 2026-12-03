@@ -1,7 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 from collections import OrderedDict
-from typing import Any, Callable, Dict, Literal, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Literal, Optional
 
 import torch
 from torch import Tensor
@@ -35,6 +35,7 @@ from megatron.core.transformer.multi_token_prediction import (
     mtp_on_this_rank,
     prepare_mtp_sequence_roll_context,
     process_mtp_loss,
+    roll_tensor,
 )
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import TransformerBlock
@@ -44,6 +45,10 @@ from megatron.core.utils import (
     deprecate_inference_params,
     is_using_quantization_scales,
 )
+
+
+if TYPE_CHECKING:
+    from megatron.core.models.hybrid.hybrid_block import HybridStackSubmodules
 
 
 class GPTModel(LanguageModule):
@@ -86,6 +91,9 @@ class GPTModel(LanguageModule):
         seq_len_interpolation_factor (Optional[float], optional):
             scale of linearly interpolating RoPE for longer sequences.
             The value must be a float larger than 1.0. Defaults to None.
+        mtp_layer_pattern (str, optional): HybridStack pattern for the MTP inner layer.
+        mtp_hybrid_submodules (HybridStackSubmodules, optional): Inner-layer specs for
+            hybrid MTP. Both arguments are passed to MultiTokenPredictionBlock.
         pg_collection (ProcessGroupCollection): Model communication process groups
     """
 
@@ -112,6 +120,8 @@ class GPTModel(LanguageModule):
         mtp_block_spec: Optional[ModuleSpec] = None,
         pg_collection: Optional[ProcessGroupCollection] = None,
         vp_stage: Optional[int] = None,
+        mtp_layer_pattern: Optional[str] = None,
+        mtp_hybrid_submodules: Optional['HybridStackSubmodules'] = None,
     ) -> None:
         super().__init__(config=config, pg_collection=pg_collection)
 
@@ -244,6 +254,8 @@ class GPTModel(LanguageModule):
                 spec=self.mtp_block_spec,
                 vp_stage=vp_stage,
                 pg_collection=self.pg_collection,
+                mtp_layer_pattern=mtp_layer_pattern,
+                hybrid_submodules=mtp_hybrid_submodules,
             )
 
             self._setup_mtp_cuda_graphs()
@@ -557,6 +569,7 @@ class GPTModel(LanguageModule):
         padding_mask: Optional[Tensor] = None,
         output_processor: Optional[Callable[..., Tensor]] = None,
         output_processor_context: Optional[Any] = None,
+        mtp_kwargs: Optional[dict] = None,
     ) -> Tensor:
         """Forward function of the GPT Model This function passes the input tensors
         through the embedding layer, and then the decoder and finally into the post
@@ -602,6 +615,11 @@ class GPTModel(LanguageModule):
         ) = preproc_output[:6]
 
         rotary_pos_cos_sin = preproc_output[6] if len(preproc_output) == 7 else None
+
+        # Per-layer (hashed n-gram) embeddings need the raw token ids, which the decoder
+        # layers never see: hand them to every PLE module of this stage before the decoder runs.
+        if self.config.ple_layer_ids:
+            self._prepare_per_layer_embeddings(input_ids, packed_seq_params, inference_context)
 
         # Pass input_ids to decoder for hash-based MoE routing
         decoder_extra_block_kwargs = extra_block_kwargs or {}
@@ -652,7 +670,55 @@ class GPTModel(LanguageModule):
             mhc_multistream=mhc_multistream,
             output_processor=output_processor,
             output_processor_context=output_processor_context,
+            mtp_kwargs=mtp_kwargs,
         )
+
+    def _prepare_per_layer_embeddings(
+        self,
+        input_ids: Optional[Tensor],
+        packed_seq_params: Optional[PackedSeqParams],
+        inference_context: Optional[BaseInferenceContext],
+    ) -> None:
+        """Compute the hashed n-gram ids for every PLE module of this pipeline stage.
+
+        The ids are derived from the raw token ids (with the n-gram context reset at
+        ``config.ple_eos_token_id`` and at packed-sequence boundaries) and stashed on the PLE
+        modules, which consume them in their forward pass.
+        """
+        ple_modules = [
+            layer.per_layer_embedding
+            for layer in getattr(self.decoder, "layers", [])
+            if getattr(layer, "per_layer_embedding", None) is not None
+        ]
+        if not ple_modules:
+            return
+        if input_ids is None:
+            raise ValueError(
+                "Per-layer embeddings require `input_ids`; passing only `decoder_input` is not "
+                "supported for models with ple_layer_ids."
+            )
+        if inference_context is not None:
+            raise NotImplementedError(
+                "Per-layer embeddings do not support the Megatron inference path yet."
+            )
+        cu_seqlens = None
+        if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
+            cu_seqlens = packed_seq_params.cu_seqlens_q
+            if packed_seq_params.cu_seqlens_q_padded is not None:
+                cu_seqlens = packed_seq_params.cu_seqlens_q_padded
+        import os
+        from megatron.core import parallel_state
+        use_input_halo = os.environ.get("QWEN38_PLE_INPUT_HALO_CP") == "1"
+        if use_input_halo and (
+            getattr(packed_seq_params, "cp_group", None) is not None
+            or getattr(packed_seq_params, "local_cp_size", None) is not None
+        ):
+            raise ValueError("Input-halo PLE does not support dynamic context parallelism")
+        for module in ple_modules:
+            module.prepare(input_ids, cu_seqlens=cu_seqlens)
+            if use_input_halo and parallel_state.get_context_parallel_world_size() > 1:
+                from megatron.core.transformer.ple_input_halo_cp import prepare_input_halo_cp
+                prepare_input_halo_cp(module, packed_seq_params)
 
     def _postprocess(
         self,
@@ -677,6 +743,7 @@ class GPTModel(LanguageModule):
         mhc_multistream=None,
         output_processor=None,
         output_processor_context=None,
+        mtp_kwargs=None,
     ):
         """Postprocesses decoder hidden states to generate logits or compute loss.
 
@@ -696,11 +763,32 @@ class GPTModel(LanguageModule):
             and inference_context.is_dynamic_batching()
             and inference_context.num_speculative_tokens > 0
         )
+        # Relax computes its main loss outside GPTModel and supplies MTP targets
+        # separately. Packed VL targets are already shifted; text targets are raw
+        # tokens. The loss mask is already aligned to next-token labels in both cases.
+        mtp_labels = labels
+        mtp_input_mask = None if mtp_kwargs is None else mtp_kwargs.get("mtp_input_mask")
+        if mtp_input_mask is not None:
+            if input_ids is None or mtp_input_mask.dtype != torch.bool:
+                raise ValueError("MTP conditioning mask requires input_ids and boolean dtype")
+            if mtp_input_mask.shape != input_ids.shape or mtp_input_mask.device != input_ids.device:
+                raise ValueError("MTP conditioning mask must match input_ids shape and device")
+        if mtp_kwargs is not None and mtp_kwargs.get("mtp_labels") is not None:
+            mtp_labels = mtp_kwargs["mtp_labels"]
+            if not mtp_kwargs.get("labels_are_shifted", False):
+                [mtp_labels] = roll_tensor(
+                    [mtp_labels],
+                    shifts=-1,
+                    dims=-1,
+                    cp_group=resolve_cp_group(self.pg_collection.cp, packed_seq_params),
+                    packed_seq_params=packed_seq_params,
+                )
         mtp_cp_group = None
         sequence_roll_context = None
         if (
             self.config.mtp_num_layers
             and (mtp_in_postprocess or self.post_process)
+            and mtp_labels is not None
             and not (in_inference_mode or is_spec_decode)
         ):
             mtp_cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
@@ -708,7 +796,7 @@ class GPTModel(LanguageModule):
             # MTP field's compact successor rows in one grouped operation. The extra
             # row covers RL's initial label derivation before the per-layer rolls.
             sequence_roll_context = prepare_mtp_sequence_roll_context(
-                tensor=input_ids if input_ids is not None else labels,
+                tensor=mtp_labels,
                 cp_group=mtp_cp_group,
                 packed_seq_params=packed_seq_params,
             )
@@ -718,15 +806,12 @@ class GPTModel(LanguageModule):
                 )
                 sequence_roll_context = sequence_roll_context.prefetch_halos(
                     width=self.config.mtp_num_layers + 1,
-                    input_ids=(
-                        input_ids
-                        if mtp_in_postprocess or (self.post_process and labels is None)
-                        else None
-                    ),
+                    input_ids=input_ids if mtp_in_postprocess else None,
                     position_ids=position_ids if roll_position_ids else None,
-                    labels=labels if self.post_process else None,
+                    labels=mtp_labels if self.post_process else None,
                     loss_mask=loss_mask if self.post_process else None,
                     padding_mask=padding_mask if mtp_in_postprocess else None,
+                    **({"mtp_input_mask": mtp_input_mask} if mtp_in_postprocess and mtp_input_mask is not None else {}),
                 )
 
         # logits and loss
@@ -734,7 +819,7 @@ class GPTModel(LanguageModule):
         if self.share_embeddings_and_output_weights:
             output_weight = self.shared_embedding_or_output_weight()
 
-        if mtp_in_postprocess and not (in_inference_mode or is_spec_decode):
+        if mtp_in_postprocess and mtp_labels is not None and not (in_inference_mode or is_spec_decode):
             hidden_states = self.mtp(
                 input_ids=input_ids,
                 position_ids=position_ids,
@@ -750,6 +835,7 @@ class GPTModel(LanguageModule):
                 sequence_len_offset=sequence_len_offset,
                 padding_mask=padding_mask,
                 embedding=self.embedding,
+                **({"mtp_input_mask": mtp_input_mask} if mtp_input_mask is not None else {}),
                 **(extra_block_kwargs or {}),
             )
 
@@ -762,11 +848,11 @@ class GPTModel(LanguageModule):
                 # Cache decoder hidden states for serial MTP computation
                 # after speculative token verification.
                 self._decoder_hidden_states_cache = hidden_states
-            else:
+            elif mtp_labels is not None:
                 # In training/eval, use the utility function for processing MTP loss/scaling.
                 hidden_states = process_mtp_loss(
                     hidden_states=hidden_states,
-                    labels=labels,
+                    labels=mtp_labels,
                     loss_mask=loss_mask,
                     output_layer=self.output_layer,
                     output_weight=output_weight,
@@ -780,6 +866,7 @@ class GPTModel(LanguageModule):
                     sequence_roll_context=sequence_roll_context,
                     scale_logits_fn=self._scale_logits if self.config.use_mup else None,
                     input_ids=input_ids,
+                    mtp_input_mask=mtp_input_mask,
                 )
         sequence_parallel_override = False
 

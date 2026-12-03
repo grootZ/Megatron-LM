@@ -500,6 +500,13 @@ class TEGroupedMLP(MegatronModule):
         # Container for fusible ops
         ops = te.pytorch.ops.Sequential()
 
+        grouped_linear = te.pytorch.ops.GroupedLinear
+        scaled_swiglu = te.pytorch.ops.ScaledSwiGLU
+        if getattr(self.config, "_relax_qwen35_optimized", False):
+            from relax.models.qwen3_5.ops.grouped_linear import QwenGroupedLinear
+            from relax.models.qwen3_5.ops.scaled_swiglu import QwenScaledSwiGLU
+            grouped_linear, scaled_swiglu = QwenGroupedLinear, QwenScaledSwiGLU
+
         # Check if there are 1 or "num_gemms" params in the GroupedLinear module.
         fc1_single_grouped_weight = self.linear_fc1.single_grouped_weight
         fc1_weight_dtype = (
@@ -524,7 +531,7 @@ class TEGroupedMLP(MegatronModule):
 
         # Create a parameterless op shell and then attach the existing GroupedLinear weights below.
         # Using meta avoids allocating duplicate weights for the fused wrapper.
-        op = te.pytorch.ops.GroupedLinear(
+        op = grouped_linear(
             self.linear_fc1.num_gemms,
             self.linear_fc1.in_features,
             self.linear_fc1.out_features,
@@ -576,12 +583,12 @@ class TEGroupedMLP(MegatronModule):
                 "activation_recompute_in_mlp"
                 in inspect.signature(te.pytorch.ops.ScaledSwiGLU).parameters
             ):
-                op = te.pytorch.ops.ScaledSwiGLU(
+                op = scaled_swiglu(
                     glu_interleave_size=glu_interleave,
                     activation_recompute_in_mlp=activation_recompute_in_mlp,
                 )
             else:
-                op = te.pytorch.ops.ScaledSwiGLU(glu_interleave_size=glu_interleave)
+                op = scaled_swiglu(glu_interleave_size=glu_interleave)
         elif self.config.activation_func == quick_gelu and self.config.gated_linear_unit:
             clamp = self.config.activation_func_clamp_value
             if clamp is not None:
@@ -632,7 +639,7 @@ class TEGroupedMLP(MegatronModule):
         ops.append(op)
 
         # FC2
-        op = te.pytorch.ops.GroupedLinear(
+        op = grouped_linear(
             self.linear_fc2.num_gemms,
             self.linear_fc2.in_features,
             self.linear_fc2.out_features,
@@ -751,7 +758,8 @@ class TEGroupedMLP(MegatronModule):
                 tokens_per_expert, dtype=torch.int64, device=permuted_probs.device
             )
 
-        if self._use_grouped_tensor:
+        # Expanded BF16 dispatch keeps variable expert counts without 256-token padding.
+        if self._use_grouped_tensor or getattr(self.config, "_relax_qwen35_optimized", False):
             if not isinstance(tokens_per_expert, torch.Tensor):
                 tokens_per_expert = torch.tensor(
                     tokens_per_expert, dtype=torch.int64, device=permuted_local_hidden_states.device
@@ -824,7 +832,15 @@ class TEGroupedMLP(MegatronModule):
         x = x.view(shape)
         return x
 
-    def forward(
+    def forward(self, permuted_local_hidden_states, tokens_per_expert, permuted_probs):
+        state = getattr(self, "_qwen_expert_checkpoint_state", None)
+        if state is not None:
+            from relax.models.qwen3_5.expert_recompute import forward
+            return forward(self, permuted_local_hidden_states, tokens_per_expert,
+                           permuted_probs, self._forward_native, state)
+        return self._forward_native(permuted_local_hidden_states, tokens_per_expert, permuted_probs)
+
+    def _forward_native(
         self,
         permuted_local_hidden_states: torch.Tensor,
         tokens_per_expert: torch.Tensor,

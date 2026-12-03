@@ -1,6 +1,7 @@
 # Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 
+import os
 from typing import List, Optional, Tuple, Union
 
 import torch
@@ -223,7 +224,19 @@ class P2PCommunicator:
                 tensor_send_next.size(), device=torch.cuda.current_device(), dtype=torch.int64
             )
 
-        if config.use_ring_exchange_p2p:
+        if os.environ.get("QWEN48_PP_SHAPE_UNBATCHED") == "1":
+            reqs = _p2p_ops(
+                tensor_send_prev=send_prev_shape_tensor,
+                tensor_recv_prev=recv_prev_shape_tensor,
+                tensor_send_next=send_next_shape_tensor,
+                tensor_recv_next=recv_next_shape_tensor,
+                group=self.pp_group,
+                prev_pipeline_rank=self.prev_rank,
+                next_pipeline_rank=self.next_rank,
+            )
+            for req in reqs.values():
+                req.wait()
+        elif config.use_ring_exchange_p2p:
             torch.distributed.ring_exchange(
                 tensor_send_prev=send_prev_shape_tensor,
                 tensor_recv_prev=recv_prev_shape_tensor,
@@ -232,34 +245,26 @@ class P2PCommunicator:
                 group=self.pp_group,
             )
         else:
-            ops = []
-            if send_prev_shape_tensor is not None:
-                send_prev_op = torch.distributed.P2POp(
-                    torch.distributed.isend, send_prev_shape_tensor, self.prev_rank, self.pp_group
-                )
-                ops.append(send_prev_op)
-            if recv_prev_shape_tensor is not None:
-                recv_prev_op = torch.distributed.P2POp(
-                    torch.distributed.irecv, recv_prev_shape_tensor, self.prev_rank, self.pp_group
-                )
-                ops.append(recv_prev_op)
-            if send_next_shape_tensor is not None:
-                send_next_op = torch.distributed.P2POp(
-                    torch.distributed.isend, send_next_shape_tensor, self.next_rank, self.pp_group
-                )
-                ops.append(send_next_op)
-            if recv_next_shape_tensor is not None:
-                recv_next_op = torch.distributed.P2POp(
-                    torch.distributed.irecv, recv_next_shape_tensor, self.next_rank, self.pp_group
-                )
-                ops.append(recv_next_op)
-            if len(ops) > 0:
-                reqs = torch.distributed.batch_isend_irecv(ops)
-                for req in reqs:
-                    req.wait()
+            # PR #5271 (Megatron-LM): shape exchange MUST use _p2p_ops rather than
+            # batch_isend_irecv. batch_isend_irecv is one tagless NCCL group; when
+            # pp_group.size()==2, prev_rank == next_rank (single physical peer) and
+            # same-peer ops pair FIFO by enqueue order. Both ranks build ops in the
+            # same fixed order but hold opposite prev/next roles → recv_prev_shape
+            # and recv_next_shape get silently crossed. _p2p_ops handles size==2
+            # via the group.WORLD split + even/odd ordering, correct for size>=4 too.
+            reqs = _p2p_ops(
+                tensor_send_prev=send_prev_shape_tensor,
+                tensor_recv_prev=recv_prev_shape_tensor,
+                tensor_send_next=send_next_shape_tensor,
+                tensor_recv_next=recv_next_shape_tensor,
+                group=self.pp_group,
+                prev_pipeline_rank=self.prev_rank,
+                next_pipeline_rank=self.next_rank,
+            )
+            for req in reqs.values():
+                req.wait()
 
-            # To protect against race condition when using batch_isend_irecv().
-            # should take this out once the bug with batch_isend_irecv is resolved.
+            # keep the CUDA sync as a defensive measure — cheap for 3-int64 tensors.
             torch.cuda.synchronize()
 
         recv_prev_shape = [0, 0, 0]
@@ -316,6 +321,9 @@ class P2PCommunicator:
         """
 
         config = self.config
+        payload_unbatched = os.environ.get("QWEN48_PP_PAYLOAD_UNBATCHED") == "1"
+        if payload_unbatched and config.use_ring_exchange_p2p:
+            raise RuntimeError("QWEN48_PP_PAYLOAD_UNBATCHED is incompatible with ring exchange")
         tensor_recv_prev_func = None
         tensor_recv_next_func = None
 
@@ -371,7 +379,12 @@ class P2PCommunicator:
                 return []
 
             p2p_func = _ring_exchange_wrapper
-        elif config.batch_p2p_comm:
+        elif self.pp_group.size() == 2:
+            # PR #5271 (Megatron-LM): size==2 has same-peer (prev_rank == next_rank);
+            # batch_isend_irecv cannot pair same-peer bidirectional ops correctly (see
+            # #1450). Force _p2p_ops which handles this via WORLD split + even/odd order.
+            p2p_func = _p2p_ops
+        elif config.batch_p2p_comm and not payload_unbatched:
             assert wait_on_reqs
             p2p_func = _batched_p2p_ops
         else:
@@ -381,10 +394,12 @@ class P2PCommunicator:
         next_rank = self.next_rank
         prev_rank = self.prev_rank
 
-        if config.use_ring_exchange_p2p or config.batch_p2p_comm:
-            reqs = []
-        else:
+        # reqs init must match p2p_func return type: _p2p_ops returns dict,
+        # _batched_p2p_ops + _ring_exchange_wrapper return list.
+        if p2p_func is _p2p_ops:
             reqs = {}
+        else:
+            reqs = []
 
         tensor_recv_prev = None
         tensor_recv_next = None
@@ -415,6 +430,7 @@ class P2PCommunicator:
 
         if (
             config.batch_p2p_comm
+            and not payload_unbatched
             and config.batch_p2p_sync
             and not torch.cuda.is_current_stream_capturing()
         ):
