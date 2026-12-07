@@ -3840,6 +3840,19 @@ def _add_training_args(parser):
         help='Disable pinning of CPU memory for parameters.',
     )
     group.add_argument(
+        '--cpu-optimizer-param-device-cast',
+        action='store_true',
+        help='In optimizer cpu offload mode, cast the CPU master weight to the device param '
+        'dtype on the device instead of inside copy_. With --use-precision-aware-optimizer '
+        'the CPU master is fp32 while the device param is bf16/fp16, so the copy-back is '
+        'cross-dtype; torch cannot do that as a plain memcpy and stages it through a '
+        'temporary pageable host buffer, making the host block for the whole transfer. '
+        'When enabled, the master weight is copied H2D into a same-dtype device staging '
+        'buffer (a real async transfer) and cast on the h2d stream, so the host does not '
+        'participate. Costs one extra device buffer sized to the largest offloaded parameter. '
+        'No effect when the two dtypes already match.',
+    )
+    group.add_argument(
         '--chunked-optimizer-state-offload',
         action='store_true',
         help='Keep selected optimizer tensor states and master weights in CPU memory between '

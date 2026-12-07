@@ -22,7 +22,12 @@ try:
 
     HAVE_DEEP_EP = True
 except ImportError:
-    HAVE_DEEP_EP = False
+    try:
+        from deep_ep import BufferV2 as Buffer
+
+        HAVE_DEEP_EP = True
+    except ImportError:
+        HAVE_DEEP_EP = False
 
 # Discover the isolated backend without initializing NCCL/JIT for legacy recipes.
 from importlib.util import find_spec

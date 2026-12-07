@@ -1340,6 +1340,22 @@ class _HybridEPManager(_DispatchManager):
         return self.tokens_per_expert
 
 
+# NOTE(agent): local XPU debug knob, default off -- see Relax traces/exp.md.
+# On Kunlunxin P800 the flex/DeepEP path dies in step 0 as soon as
+# CUDA_DEVICE_MAX_CONNECTIONS>1 gives the device more than one hardware queue
+# (illegal memory access, or a TE unpermute ctx mismatch), while the alltoall
+# dispatcher survives. async_finish and allocate_on_comm_stream are the two
+# DeepEP knobs that only matter once streams really run concurrently, so make
+# them overridable without editing every call site. Unset => upstream defaults.
+def _flex_ep_default(name: str, upstream: bool) -> bool:
+    import os
+
+    v = os.environ.get("MCORE_FLEX_EP_" + name)
+    if v is None:
+        return upstream
+    return v not in ("0", "false", "False")
+
+
 class _DeepepManager(_DispatchManager):
     """
     A manager class to handle fused all-to-all communication processes for MoE models using
@@ -2087,8 +2103,8 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         self,
         hidden_states: torch.Tensor,
         probs: Optional[torch.Tensor] = None,
-        async_finish: bool = True,
-        allocate_on_comm_stream: bool = True,
+        async_finish: Optional[bool] = None,
+        allocate_on_comm_stream: Optional[bool] = None,
     ):
         """
         Execute fused permutation and AlltoAll communication.
@@ -2107,6 +2123,10 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         Returns:
             A tuple of dispatched tokens and probabilities.
         """
+        if async_finish is None:
+            async_finish = _flex_ep_default("ASYNC_FINISH", True)
+        if allocate_on_comm_stream is None:
+            allocate_on_comm_stream = _flex_ep_default("ALLOCATE_ON_COMM_STREAM", True)
         if self.shared_experts is not None:
             self.shared_experts.wait_current_stream()
         dispatched_hidden_states = self._comm_manager.dispatch(
@@ -2149,8 +2169,8 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
     def token_combine(
         self,
         hidden_states: torch.Tensor,
-        async_finish: bool = True,
-        allocate_on_comm_stream: bool = True,
+        async_finish: Optional[bool] = None,
+        allocate_on_comm_stream: Optional[bool] = None,
     ):
         """Executes fused un-permutation and communication using DeepEP kernels.
 
@@ -2166,6 +2186,10 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         """
         # Make sure the shared experts fc2 is not overlapped with routed experts GEMM
         # when CUDA_DEVICE_MAX_CONNECTIONS>1.
+        if async_finish is None:
+            async_finish = _flex_ep_default("ASYNC_FINISH", True)
+        if allocate_on_comm_stream is None:
+            allocate_on_comm_stream = _flex_ep_default("ALLOCATE_ON_COMM_STREAM", True)
         if self.shared_experts is not None:
             self.shared_experts.wait_current_stream()
         return self._comm_manager.combine(hidden_states, async_finish, allocate_on_comm_stream)

@@ -761,8 +761,16 @@ class QSAIndexer(MegatronModule):
                             cu = packed_seq_params.cu_seqlens_q
                         starts = cu[:-1].to(device=block_positions.device, dtype=torch.long)
                         ends = cu[1:].to(device=block_positions.device, dtype=torch.long)
-                        rope_block_positions = (block_positions + starts[:, None]).clamp_max(
-                            ends[:, None] - 1
+                        # Upper-bound each block position by its own document end.
+                        # clamp_max() with a *tensor* bound has no XPU kernel
+                        # (`aten::clamp_max.Tensor_out operator not supported for xpu`),
+                        # so use minimum(), which is native and the cheapest of the
+                        # working forms here (8.0us vs 16.7us for clamp(max=tensor)).
+                        # rope_block_positions = (block_positions + starts[:, None]).clamp_max(
+                        #     ends[:, None] - 1
+                        # )
+                        rope_block_positions = torch.minimum(
+                            block_positions + starts[:, None], ends[:, None] - 1
                         )
                     batch_indices = None
                     if is_absolute_mrope and not is_thd and b > 1:

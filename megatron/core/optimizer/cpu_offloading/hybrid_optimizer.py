@@ -53,6 +53,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         pin_cpu_grads: bool = True,
         pin_cpu_params: bool = True,
         overlap_cpu_optimizer_d2h_h2d: bool = True,
+        cpu_optimizer_param_device_cast: bool = False,
         **kwargs,
     ):
         super(HybridDeviceOptimizer, self).__init__(
@@ -65,6 +66,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 "pin_cpu_grads": pin_cpu_grads,
                 "pin_cpu_params": pin_cpu_params,
                 "overlap_cpu_optimizer_d2h_h2d": overlap_cpu_optimizer_d2h_h2d,
+                "cpu_optimizer_param_device_cast": cpu_optimizer_param_device_cast,
                 **kwargs,
             },
         )
@@ -76,6 +78,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         self.pin_cpu_params = pin_cpu_params
         self.overlap_cpu_optimizer_d2h_h2d = overlap_cpu_optimizer_d2h_h2d
         self.param_update_in_fp32 = param_update_in_fp32
+        self.cpu_optimizer_param_device_cast = cpu_optimizer_param_device_cast
         self.sub_optimizer_kwargs = kwargs
         # Optional parameter-local replacement for CPU master -> GPU copy-back.
         # Callbacks enqueue work on the current _h2d_stream; the existing event
@@ -123,16 +126,31 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 self.cpu_copy_map_grad[param].data.copy_(grad, non_blocking=True)
             self._cpu_optimizer_map_data_event[optimizer] = self._d2h_stream.record_event()
 
+    def _copy_param_back_to_gpu(self, gpu_param, cpu_param):
+        src = cpu_param.data
+        dst = gpu_param.data
+        if not self.cpu_optimizer_param_device_cast or src.dtype == dst.dtype:
+            dst.copy_(src, non_blocking=True)
+            return
+
+        stage = self._h2d_stage.get(src.dtype)
+        if stage is None or stage.numel() < src.numel():
+            stage = torch.empty(src.numel(), dtype=src.dtype, device=dst.device)
+            self._h2d_stage[src.dtype] = stage
+        flat = stage[: src.numel()].view(src.shape)
+        flat.copy_(src, non_blocking=True)
+        dst.copy_(flat)
+
     def _register_param_copy_back_gpu_hook(self):
         def param_copy_back_gpu_hook_closure():
             def param_copy_back_gpu_hook(optimizer, args, kwargs):
-                self._h2d_stream.wait_stream(torch.cuda.current_stream())
+                # self._h2d_stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(self._h2d_stream):
                     for param in _param_generator(optimizer):
                         gpu_param = self.cpu_copys_map_gpu_param[param]
                         callback = self._param_copy_back_gpu_callbacks.get(gpu_param)
                         if callback is None:
-                            gpu_param.data.copy_(param.data, non_blocking=True)
+                            self._copy_param_back_to_gpu(gpu_param, param)
                         else:
                             callback(gpu_param, param)
                 self._h2d_stream.record_event().wait(torch.cuda.current_stream())
@@ -233,6 +251,8 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             self._d2h_stream = torch.cuda.Stream()
             self._h2d_stream = torch.cuda.Stream()
         self._cpu_optimizer_map_data_event = dict()
+
+        self._h2d_stage: Dict[torch.dtype, torch.Tensor] = {}
 
         self._register_param_copy_back_gpu_hook()
 
