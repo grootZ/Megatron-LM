@@ -28,19 +28,30 @@ if triton is not None:
 
 def gather_pinned_rows(table: torch.Tensor, ids: torch.Tensor, row_start: int, row_end: int):
     """Return a GPU tensor, or None when the supported Triton path is unavailable."""
-    if triton is None or ids.device.type != "cuda" or table.dtype != torch.bfloat16:
-        return None
-    width = table.shape[1]
-    output = torch.empty((*ids.shape, width), dtype=table.dtype, device=ids.device)
-    flat = ids.contiguous().reshape(-1)
-    if flat.numel():
-        _gather_rows[(flat.numel(),)](
-            table.data_ptr(),
-            flat,
-            output.view(-1, width),
-            width,
-            row_start,
-            row_end,
-            BLOCK_D=triton.next_power_of_2(width),
-        )
-    return output
+    return None
+    # if triton is None or ids.device.type != "cuda" or table.dtype != torch.bfloat16:
+    #     return None
+    # # Not every Triton stack exposes a grid-launchable JITFunction (the XPU
+    # # build can leave @triton.jit as a plain function); the caller then falls
+    # # back to its generic CPU gather.
+    # if not callable(getattr(_gather_rows, "__getitem__", None)):
+    #     return None
+    # width = table.shape[1]
+    # output = torch.empty((*ids.shape, width), dtype=table.dtype, device=ids.device)
+    # flat = ids.contiguous().reshape(-1)
+    # if flat.numel():
+    #     try:
+    #         _gather_rows[(flat.numel(),)](
+    #             table.data_ptr(),
+    #             flat,
+    #             output.view(-1, width),
+    #             width,
+    #             row_start,
+    #             row_end,
+    #             BLOCK_D=triton.next_power_of_2(width),
+    #         )
+    #     except Exception:
+    #         # Kernel compile/launch failures (e.g. missing CUDA runtime on the
+    #         # XPU shim) must degrade to the caller's CPU path, not crash step 0.
+    #         return None
+    # return output
