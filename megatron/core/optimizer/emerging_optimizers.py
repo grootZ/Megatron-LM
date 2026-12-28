@@ -10,6 +10,7 @@ To add a new emerging optimizer:
 
 import inspect
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Literal, Optional, get_args
 
@@ -157,6 +158,21 @@ _EMERGING_OPTIMIZERS: Dict[str, EmergingOptimizerEntry] = {}
 # ===========================================================================
 
 
+def _subclass_defines_step(cls: type) -> bool:
+    """Whether a class between ``cls`` and the vendor base overrides ``step``.
+
+    ``torch.optim.Optimizer.__init__`` wraps ``step`` with profiler hooks on the
+    instantiated class, so the override check walks the MRO and ignores wrapper
+    attributes that land on ``TensorParallelMuon`` itself and on torch's Optimizer.
+    """
+    for klass in cls.__mro__:
+        if klass is TensorParallelMuon or klass.__module__.startswith("torch."):
+            continue
+        if "step" in klass.__dict__:
+            return klass is not OrthogonalizedOptimizer
+    return False
+
+
 class TensorParallelMuon(OrthogonalizedOptimizer):
     """Tensor Parallel Muon optimizer."""
 
@@ -229,6 +245,110 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             fp32_matmul_prec=fp32_matmul_prec,
             scaled_orthogonalize_fn=scaled_orthogonalize_fn,
         )
+        self._ns_settings = (num_ns_steps, coefficient_type, scale_mode, extra_scale_factor)
+        # The stock step orthogonalises one parameter at a time: ~15 kernel launches per
+        # parameter, which is CPU dispatch bound on accelerators with a high per-call
+        # launch cost (XPU: ~1.3 s wall for ~0.4 s of GPU work on a 600-parameter model).
+        # Bind the batched step on this instance only; subclasses that define their own
+        # step (e.g. AdaptiveMuon) keep theirs.
+        if os.environ.get("MCORE_MUON_BATCHED_NS", "0") == "1" and not _subclass_defines_step(type(self)):
+            log_single_rank(logger, logging.INFO, "Muon uses the batched Newton-Schulz step (MCORE_MUON_BATCHED_NS=1)")
+            # Optimizer.__init__ wraps the class ``step`` with ``profile_hook_step``, which runs the
+            # registered step pre/post hooks; keep that wrapper around the replacement as well.
+            # The hook wrapper expects an unbound function, so bind it like a method afterwards.
+            self.step = self.profile_hook_step(TensorParallelMuon._batched_step).__get__(self)  # type: ignore[method-assign]
+
+    def _batched_orthogonalize(
+        self, grads: list[torch.Tensor], tp_group, partition_dim: Optional[int], tp_mode: str
+    ) -> torch.Tensor:
+        """Orthogonalise same-shape parameter shards in one Newton-Schulz call.
+
+        Mirrors ``scaled_orthogonalize_fn`` + ``newton_schulz_tp`` for a stack of
+        gradients: TP-duplicated parameters are gathered with one ``all_gather`` per
+        stack, TP-distributed ones keep the sharded iteration. The scale factor only
+        depends on the (global) shape, which is shared by the stack.
+        """
+        from emerging_optimizers.orthogonalized_optimizers.muon import get_muon_scale_factor
+        from emerging_optimizers.orthogonalized_optimizers.muon_utils import newton_schulz
+
+        num_ns_steps, coefficient_type, scale_mode, extra_scale_factor = self._ns_settings
+        x = torch.stack(grads)
+        size = [x.size(-2), x.size(-1)]
+        tp_size = get_pg_size(tp_group) if tp_group is not None else 1
+        if partition_dim is not None:
+            size[partition_dim] *= tp_size
+        if tp_group is not None and tp_mode in ("duplicated", "blockwise") and partition_dim is not None:
+            shards = [torch.empty_like(x) for _ in range(tp_size)]
+            torch.distributed.all_gather(shards, x, group=tp_group)
+            dim = partition_dim + 1
+            orth = newton_schulz(torch.cat(shards, dim=dim), num_ns_steps, coefficient_type)
+            orth = orth.chunk(tp_size, dim=dim)[torch.distributed.get_rank(tp_group)]
+        else:
+            orth = newton_schulz(
+                x,
+                num_ns_steps,
+                coefficient_type,
+                transpose=None if partition_dim is None else partition_dim == 0,
+                tp_group=tp_group if tp_mode == "distributed" else None,
+            )
+        return orth * (get_muon_scale_factor(size[0], size[1], mode=scale_mode) * extra_scale_factor)
+
+    @torch.no_grad()
+    def _batched_step(self, closure: Optional[Callable[[], float]] = None) -> Optional[float]:
+        """Stock step with the orthogonalisation batched per (shape, dtype, TP, partition) bucket.
+
+        Weight decay, momentum and the Nesterov update stay per parameter; split-QKV
+        parameters and single-element buckets use ``self.orthogonalize``. The stock
+        ``step`` runs under ``Optimizer.step``'s no-grad wrapper; an instance-level
+        replacement has to disable grad itself.
+        """
+        from emerging_optimizers import utils
+
+        if closure is not None:
+            raise ValueError("closure is not supported")
+        for group in self.param_groups:
+            self._init_group(group)
+            group_kwargs = {k: v for k, v in group.items() if k != "params"}
+            buckets: Dict[tuple, list] = {}
+            singles: list = []
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                grad = p.grad
+                state = self.state[p]
+                self._apply_weight_decay_inplace(p, grad, group["lr"], group["weight_decay"])
+                state["momentum_buffer"].lerp_(grad, 1 - group["momentum"])
+                grad = grad.lerp(state["momentum_buffer"], group["momentum"]) if self.nesterov else state["momentum_buffer"]
+                key = None
+                if not (self.split_qkv and self.is_qkv_fn(p)):
+                    tp_group = (
+                        self.pg_collection.expt_tp if getattr(p, "expert_tp", False) else self.pg_collection.tp
+                    ) if self.pg_collection else None
+                    partition_dim = None if self.tp_mode == "blockwise" else getattr(p, "partition_dim", None)
+                    if partition_dim == -1:
+                        partition_dim = None
+                    key = (tuple(grad.shape), grad.dtype, tp_group, partition_dim, self.tp_mode)
+                if key is None:
+                    singles.append((p, grad))
+                else:
+                    buckets.setdefault(key, []).append((p, grad))
+
+            with utils.fp32_matmul_precision(self.fp32_matmul_prec):
+                for key, items in buckets.items():
+                    if len(items) == 1:
+                        singles.extend(items)
+                        continue
+                    orth = self._batched_orthogonalize([g for _, g in items], key[2], key[3], key[4])
+                    for (p, _), update in zip(items, orth, strict=True):
+                        self.pre_weight_update_fn_inplace(p, update)
+                        p.add_(update, alpha=-group["lr"])
+                        self.post_weight_update_fn_inplace(p)
+                for p, grad in singles:
+                    orth_grad = self.orthogonalize(p, grad, **group_kwargs)
+                    self.pre_weight_update_fn_inplace(p, orth_grad)
+                    p.add_(orth_grad, alpha=-group["lr"])
+                    self.post_weight_update_fn_inplace(p)
+        return None
 
     def orthogonalize(self, p: torch.Tensor, grad: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         """Orthogonalize the momentum.
