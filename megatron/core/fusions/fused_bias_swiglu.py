@@ -3,6 +3,9 @@
 
 # pylint: disable=missing-function-docstring, missing-class-docstring
 
+import logging
+import os
+
 import torch
 import torch.nn.functional as F
 
@@ -272,6 +275,9 @@ class SwiGLUFunction(torch.autograd.Function):
 
 
 class WeightedSwiGLUFunction(torch.autograd.Function):
+    _native = os.getenv("RELAX_XPU_WEIGHTED_SWIGLU") == "1"
+    _logged = False
+
     @staticmethod
     def forward(ctx, input, weights, fp8_input_store, clamp_value):
         input_for_backward = input.to(torch.float8_e4m3fn) if fp8_input_store else input
@@ -279,6 +285,30 @@ class WeightedSwiGLUFunction(torch.autograd.Function):
         ctx.ori_input_dtype = input.dtype
         ctx.fp8_input_store = fp8_input_store
         ctx.clamp_value = clamp_value
+        ctx.native = (
+            WeightedSwiGLUFunction._native
+            and not fp8_input_store
+            and clamp_value is None
+            and input.device.type in ("cuda", "xpu", "privateuseone")
+            and input.device == weights.device
+            and input.dtype == torch.bfloat16
+            and weights.dtype == torch.float32
+            and input.ndim == 2
+            and input.shape[1] == 1024
+            and input.shape[0] > 0
+            and weights.shape == (input.shape[0], 1)
+            and input.is_contiguous()
+            and weights.is_contiguous()
+            and hasattr(torch.ops.custom_ops, "weighted_swiglu")
+            and hasattr(torch.ops.custom_ops, "weighted_swiglu_grad")
+        )
+        if ctx.native:
+            out = input.new_empty((input.shape[0], 512))
+            torch.ops.custom_ops.weighted_swiglu(input, weights, True, out=out)
+            if not WeightedSwiGLUFunction._logged:
+                logging.getLogger(__name__).warning("XPU WeightedSwiGLU hit %s", input.shape)
+                WeightedSwiGLUFunction._logged = True
+            return out
         if clamp_value is not None and clamp_value > 0:
             res = clamped_weighted_swiglu(input, weights, clamp_value)
         else:
@@ -288,6 +318,12 @@ class WeightedSwiGLUFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         input, weights = ctx.saved_tensors
+        if ctx.native and not torch.is_grad_enabled():
+            dx, dw = torch.empty_like(input), torch.empty_like(weights)
+            torch.ops.custom_ops.weighted_swiglu_grad(
+                input, grad_output.contiguous(), weights, True, dx=dx, dw=dw
+            )
+            return dx, dw, None, None
         input = input.to(ctx.ori_input_dtype) if ctx.fp8_input_store else input
         if ctx.clamp_value is not None and ctx.clamp_value > 0:
             tmp, wgrad = clamped_weighted_swiglu_back(grad_output, input, weights, ctx.clamp_value)

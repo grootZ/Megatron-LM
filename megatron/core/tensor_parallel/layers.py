@@ -356,6 +356,117 @@ class VocabParallelEmbedding(torch.nn.Module):
             )
         }
 
+_FAST_GEMM_RESOLVED = None
+_FAST_GEMM_SITES = None
+
+
+def _fast_gemm(site):
+    """Return the XPU fc_fusion GEMM for `site`, or None when it is disabled.
+
+    RELAX_FAST_LINEAR_GEMM selects the call sites: "1" enables all of them, or
+    pass a comma separated subset of fprop/dgrad/wgrad. The fused kernel casts
+    bf16 operands to fp16 with a per-tensor scale, which on P800 runs at roughly
+    twice the throughput of the default bf16/TF32 path.
+    """
+    global _FAST_GEMM_RESOLVED, _FAST_GEMM_SITES
+    if _FAST_GEMM_RESOLVED is None:
+        spec = os.environ.get("RELAX_FAST_LINEAR_GEMM", "0")
+        _FAST_GEMM_SITES = (
+            {"fprop", "dgrad", "wgrad"}
+            if spec == "1"
+            else {p.strip() for p in spec.split(",") if p.strip()}
+        )
+        if spec == "0" or not _FAST_GEMM_SITES:
+            _FAST_GEMM_RESOLVED = False
+        else:
+            try:
+                import transformer_engine_torch
+
+                _FAST_GEMM_RESOLVED = transformer_engine_torch.gemm
+            except ImportError:
+                _FAST_GEMM_RESOLVED = False
+    if not _FAST_GEMM_RESOLVED or site not in _FAST_GEMM_SITES:
+        return None
+    return _FAST_GEMM_RESOLVED
+
+
+def _fast_gemm_usable(*tensors):
+    return all(
+        t is not None and t.is_cuda and t.dtype in (torch.bfloat16, torch.float16) for t in tensors
+    )
+
+
+def _fast_gemm_operand(activation):
+    activation = activation.contiguous()
+    if activation.untyped_storage().nbytes() > activation.numel() * activation.element_size():
+        return activation.clone()
+    return activation
+
+
+_cache_head = os.getenv("RELAX_XPU_HEAD_CACHE") == "1"
+_head_cache_logged = set()
+
+
+def _head_options(weight, site):
+    """Pin only the trainable TP2 vocab projection, retaining the BF16 master."""
+    if not (
+        _cache_head
+        and isinstance(weight, torch.nn.Parameter)
+        and weight.dtype == torch.bfloat16
+        and weight.requires_grad
+        and weight.is_contiguous()
+    ):
+        return {}
+    import transformer_engine_torch as tex
+
+    tex.track_pinned_operand(weight)
+    if site not in _head_cache_logged:
+        warnings.warn(f"opt2 head cache {site} {tuple(weight.shape)}", stacklevel=2)
+        _head_cache_logged.add(site)
+    return dict(rhs_is_parameter=True, cache_rhs=True, memory_efficient_rhs=False) ## TODO
+
+
+def _linear_fprop(total_input, weight):
+    """total_input @ weight.t()"""
+    gemm = _fast_gemm("fprop")
+    if gemm is None or not _fast_gemm_usable(total_input, weight):
+        return torch.matmul(total_input, weight.t())
+    lhs = _fast_gemm_operand(total_input.reshape(-1, total_input.size(-1)))
+    out = torch.empty(
+        lhs.size(0), weight.size(0), dtype=total_input.dtype, device=total_input.device
+    )
+    gemm(lhs, weight, rhs_trans=True, out=out, **_head_options(weight, "fprop"))
+    return out.view(*total_input.shape[:-1], weight.size(0))
+
+
+def _linear_dgrad(grad_output, weight):
+    """grad_output @ weight"""
+    gemm = _fast_gemm("dgrad")
+    if gemm is None or not _fast_gemm_usable(grad_output, weight):
+        return grad_output.matmul(weight)
+    lhs = grad_output.reshape(-1, grad_output.size(-1)).contiguous()
+    out = torch.empty(
+        lhs.size(0), weight.size(1), dtype=grad_output.dtype, device=grad_output.device
+    )
+    gemm(lhs, weight, out=out, **_head_options(weight, "dgrad"))
+    return out.view(*grad_output.shape[:-1], weight.size(1))
+
+
+def _linear_wgrad_accum_fp32(total_input, grad_output, main_grad):
+    """main_grad += grad_output.t() @ total_input, accumulating in fp32."""
+    gemm = _fast_gemm("wgrad")
+    if gemm is None or not _fast_gemm_usable(total_input, grad_output):
+        fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(total_input, grad_output, main_grad)
+        return
+    gemm(
+        lhs=grad_output.contiguous(),
+        rhs=_fast_gemm_operand(total_input),
+        lhs_trans=True,
+        is_wgrad=True,
+        beta=1.0,
+        out=main_grad,
+    )
+
 
 class LinearWithFrozenWeight(torch.autograd.Function):
     """Linear operator that does not calculate gradient for weight.
@@ -515,7 +626,7 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         else:
             total_input = input
 
-        output = torch.matmul(total_input, weight.t())
+        output = _linear_fprop(total_input, weight)
         if bias is not None:
             output = output + bias
         return output
@@ -558,7 +669,7 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                 total_input = all_gather_buffer
             else:
                 total_input = input
-        grad_input = grad_output.matmul(weight)
+        grad_input = _linear_dgrad(grad_output, weight)
 
         if ctx.sequence_parallel and wgrad_compute:
             # pylint: disable=possibly-used-before-assignment
@@ -612,7 +723,7 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                         torch.matmul(grad_output.t(), total_input, out=weight.main_grad)
                 else:
                     if weight.main_grad.dtype == torch.float32:
-                        fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(
+                        _linear_wgrad_accum_fp32(
                             total_input, grad_output, weight.main_grad
                         )
                     elif weight.main_grad.dtype in (torch.float16, torch.bfloat16):
